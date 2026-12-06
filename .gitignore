@@ -5,7 +5,7 @@ __pycache__/
 .ruff_cache/
 .env
 
-# モデル重み・巨大バイナリは絶対にGitに入れない（CT 109 -> Mac間はrsync同期）
+# モデル重み・巨大バイナリはGit管理外（CT 109 -> Mac間はrsync同期）
 *.safetensors
 *.bin
 *.gguf

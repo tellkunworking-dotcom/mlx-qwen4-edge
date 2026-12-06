@@ -1,7 +1,7 @@
 # CLAUDE.md — Project Rules & Architecture Guidelines
 
 ## 1. Project Goal
-Apple MLX を拡張し、Qwen4 35B-3W を MacBook Pro (M5 Pro / 48GB) 上で高精度・低容量・高日本語性能で動作させる推論エンジンを構築する。
+Apple MLX を拡張し、Qwen4-35B-A3B を MacBook Pro (M5 Pro / 48GB) 上で高精度・低容量・高日本語性能で動作させる推論エンジンを構築する。
 5つのコア要素:
 1. アダマール変換 (`mx.hadamard_transform`) + 3bit量子化 (`mx.quantize`)
 2. 動的レイヤスキップ
