@@ -1,0 +1,33 @@
+[project]
+name = "mlx-qwen4-edge"
+version = "0.1.0"
+description = "MLX extension for Qwen4 35B-3W: Hadamard 3-bit quantization, dynamic layer skipping, KV compression, and ANE-GPU speculative decoding."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0.0",
+    "safetensors>=0.4.5",
+    "huggingface-hub>=0.26.0",
+    "pydantic>=2.9.0",
+]
+
+[project.optional-dependencies]
+cpu = [
+    "mlx[cpu]>=0.32.0",
+]
+mac = [
+    "mlx>=0.32.0",
+    "mlx-lm>=0.20.0",
+    "coremltools>=8.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
