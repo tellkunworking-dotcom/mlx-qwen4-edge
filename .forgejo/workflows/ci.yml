@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Sync dependencies (CPU + dev)
+        run: uv sync --extra cpu --extra dev
+
+      - name: Run Ruff
+        run: uv run ruff check .
+
+      - name: Run Pytest
+        run: uv run pytest || [ $? -eq 5 ]
