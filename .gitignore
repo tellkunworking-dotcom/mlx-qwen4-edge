@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .env
+.claude/settings.local.json
 
 # モデル重み・巨大バイナリはGit管理外（CT 109 -> Mac間はrsync同期）
 *.safetensors

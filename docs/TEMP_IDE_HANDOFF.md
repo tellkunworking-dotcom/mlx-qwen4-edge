@@ -11,9 +11,10 @@
 - **現在位置:** **Stage 2 完了 → Gate 1（Plan 承認待ち）**
 - **厳守事項:**
   1. **Gate 1 の人間承認（LGTM）が出るまで `src/`・`tests/` のコーディングには着手しない。**
-  2. モデル重み（`*.safetensors` 等）やトークン/シークレットを絶対に Git に含めない。
+  2. モデル重み（`*.safetensors` 等）やトークン/シークレットを絶対に Git に含めない（秘密情報は `.gitignore` 済みの `.claude/settings.local.json` または CT 109 環境変数へ隔離）。
   3. 35B+ モデルを全ロードしない（CT 109 は RAM 16GB 制限・ハード上限 14GB）。
-  4. すべての PR は `AGENTS.md` Section 4 の **PR Knowledge Return（4 項目）** を必須とする。
+  4. **Forgejo vs GitHub 運用:** Issue・承認・報告は GitHub（`tellkunworking-dotcom/mlx-qwen4-edge`）、コード Push・CI・PR マージ正本は Forgejo。Forgejo PR 作成時は、必須 4 セクションの知識還元サマリを対応する GitHub Issue にもコメント転記する。
+  5. **Pure Lean 4 独立検証ルール:** ① **Mathlib 導入禁止**（16GB RAM 保護のため Pure Lean 4 厳守）、② **責務分離**（Lean 4 = 離散・構造的不変条件 / `pytest` + `Hypothesis` = 浮動小数点誤差・直交性・GPTQ/KL 劣化）、③ **非ブロッキング**（Phase 1 初回実装・最小動作確認をブロックしない独立ステップ）、④ Antigravity 定理固定・15 ターン上限。`elan` は Gate 1 承認後の証明タスク着手直前に **`ELAN_HOME=/mnt/models/elan`** で導入する。
 
 ---
 
@@ -54,7 +55,10 @@
 
 - **CT 109 (`ml-sandbox` / `192.168.1.210`):**
   - `/mnt/models` に **147 GB（空き 140 GB）** マウント済み（`hf_cache`, `quantized`, `raw`, `tmp/uv_cache` 初期化済み）
-  - `uv 0.13.13`, `mlx 0.32.5` (`hadamard_transform` / `quantize` 確認済), `pyright 1.1.414`, Claude Code CLI + MCP (`context7`, `github` 接続確認済)
+  - `uv 0.13.13`, `mlx 0.32.5` (`hadamard_transform` / `quantize` 確認済), `pyright 1.1.414`, Claude Code CLI + MCP (`context7`, `github` 接続確認済、重複プラグイン整理済み)
+  - `.claude/settings.json`（`permissions.allow/deny` + パス系 `"env"` のみ、秘密情報なし）および最小スキル 2 種（`pre-commit-gate`, `pr-return`）整備済み、`claude -p` 非対話疎通確認済み
+  - Issue/PR テンプレート整備済み（`.github/ISSUE_TEMPLATE/01-macro-plan.md`, `02-escalation.md`, `.forgejo/PULL_REQUEST_TEMPLATE.md`）
+  - Lean 4（`elan`）は未導入（Gate 1 承認後の Lean 4 証明タスク着手直前に `ELAN_HOME=/mnt/models/elan` で導入予定）
 - **Mac (M5 Pro / 48GB):**
   - Antigravity MCP (`context7`, `github`) 設定済み（`~/.gemini/config/mcp_config.json`）
   - Mac 側 `.venv`（`uv sync --extra mac --extra dev`）は Phase 1 実装 / ベースライン実測開始時に構築予定（Python バージョン固定の要否を確認）。

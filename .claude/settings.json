@@ -1,11 +1,52 @@
 {
+  "env": {
+    "HF_HOME": "/mnt/models/hf_cache",
+    "UV_CACHE_DIR": "/mnt/models/tmp/uv_cache",
+    "TMPDIR": "/mnt/models/tmp",
+    "ELAN_HOME": "/mnt/models/elan",
+    "PATH": "/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  },
   "permissions": {
+    "allow": [
+      "Read",
+      "Edit",
+      "Write",
+      "Glob",
+      "Grep",
+      "Bash(uv run *)",
+      "Bash(uv --version)",
+      "Bash(pyright *)",
+      "Bash(pyright --version)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git branch*)",
+      "Bash(git checkout -b *)",
+      "Bash(git switch -c *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git push -u origin *)",
+      "Bash(git push origin *)",
+      "Bash(git pull *)",
+      "Bash(git fetch *)",
+      "Bash(ls *)",
+      "Bash(find *)",
+      "Bash(mkdir *)",
+      "Bash(wc *)",
+      "mcp__context7__*",
+      "mcp__github__*"
+    ],
     "deny": [
       "Bash(ssh *)",
       "Bash(scp *)",
       "Bash(git push --force*)",
       "Bash(git push -f*)",
-      "Bash(rm -rf /mnt/models*)"
+      "Bash(git push origin main)",
+      "Bash(git push origin master)",
+      "Bash(rm -rf /mnt/models*)",
+      "Bash(rm -rf /*)",
+      "Read(.env)",
+      "Read(.claude/settings.local.json)"
     ]
   }
 }

@@ -40,3 +40,20 @@
   2. **Design & Math Mapping**: Intuitive explanation linking the mathematical concept (`docs/math-foundations.md`) to the implemented functions.
   3. **Verification**: `ruff`/`pytest` status, CT 109 peak RAM, and Mac M5 Pro benchmark numbers.
   4. **Trade-offs & ADRs**: Links to `docs/decisions/` or `docs/experiments/`.
+
+## 5. Forgejo vs GitHub Operations & Issue Sync Rules
+- **Source of Truth Split**:
+  - **GitHub (`tellkunworking-dotcom/mlx-qwen4-edge`)**: Issue 管理・マクロプラン承認（Gate 1）・異常エスカレーション（Gate 2）・進捗報告（Gate 3）。テンプレートは `.github/ISSUE_TEMPLATE/` を使用する。
+  - **Forgejo (`http://192.168.1.204:3000/terukun/mlx-qwen4-edge.git`)**: コード Push・CI 実行・PR 作成および `main` マージの正本（GitHub へは一方向 Push Mirror。GitHub 側での PR マージは禁止）。PR テンプレートは `.forgejo/PULL_REQUEST_TEMPLATE.md` を使用する。
+- **Mandatory PR-to-Issue Knowledge Sync**:
+  - Push Mirror では Forgejo PR の本文・コメントが GitHub に同期されないため、**Forgejo で PR を作成したら、必須 4 セクションの知識還元サマリを対応する GitHub Issue にも必ずコメント転記する**。
+
+## 6. Formal Verification Rules (Pure Lean 4 + Hypothesis)
+コアロジックの設計手戻りを防ぐため、任意・独立の形式検証ステップとして Pure Lean 4 を併用する。以下の制約を厳守すること：
+1. **Mathlib 導入禁止（Pure Lean 4 厳守）**: CT 109 の 16GB RAM を保護するため、Mathlib 依存は一切追加しない。
+2. **責務分離**:
+   - **Pure Lean 4 (`formal/*.lean`)**: 離散・構造的不変条件（bit パッキング整合性、MoE 混合 bit 配分の総予算制約、Tiered Bucket 全単射性、シャード分割の網羅性など）に限定する。
+   - **`pytest` + `Hypothesis` (`tests/`)**: 浮動小数点誤差、直交性（`||R^T R - I||`）、GPTQ / KL 劣化、CT 109 ピーク RAM 検証を担当する。
+3. **非ブロッキング**: Phase 1 の初回実装・最小動作確認をブロックしない独立検証ステップとして扱う。
+4. **定理文固定 & タイムボックス**: Antigravity が定理シグネチャ（`sorry` 付き）を起草し Gate 1 で承認する。Claude Code は定理文を変更せず **1 定理あたり上限 15 ターン / 15 分** で証明し、超過時は Gate 2 へエスカレーションする。
+5. **導入タイミングと配置先**: CT 109 への Lean 4（`elan`）導入は Gate 1 承認後の Lean 4 証明タスク着手直前とし、OS 30GB ディスク圧迫防止のため **`ELAN_HOME=/mnt/models/elan`** を指定する。

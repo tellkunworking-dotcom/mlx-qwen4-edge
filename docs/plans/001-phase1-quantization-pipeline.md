@@ -70,14 +70,18 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-    P["Antigravity\nMacro Plan 001"] --> G1{"Gate 1: Plan Approval\nMermaid / Math / Boundaries"}
+    P["Antigravity\nMacro Plan 001 +\nGitHub Plan Issue"] --> G1{"Gate 1: Plan Approval\nGitHub Issue LGTM"}
     G1 -- "LGTM" --> C1["Claude Code (CT 109)\nP0-1..P0-4 Micro-Commits\n(100-300 LOC / commit)"]
-    C1 -. "Arch mismatch /\nRAM > 14GB / Rate limit" .-> G2{"Gate 2: Escalation"}
-    C1 --> CI["Forgejo CI\nruff + pyright + pytest"]
-    CI --> PR["PR w/ Knowledge Return\n(TL;DR + Math Mapping)"]
+    G1 -. "独立・非ブロッキング\n(着手順番到来時)" .-> L4["Pure Lean 4 証明\nformal/*.lean (Mathlib禁止)\n上限15ターン/定理"]
+    L4 -. "タイムボックス超過" .-> G2
+    C1 -. "Arch mismatch /\nRAM > 14GB / Rate limit" .-> G2{"Gate 2: Escalation\nGitHub Escalation Issue"}
+    C1 --> CI["Forgejo CI\nruff + pyright + pytest/Hypothesis"]
+    CI --> PR["Forgejo PR (正本)\n+ GitHub Issue へ 4項目転記"]
     PR --> M["Antigravity (Mac)\nM5 Pro 実機ベンチ & 記録"]
-    M --> G3{"Gate 3: Human Review\nMerge & Unlock Next Sub-phase"}
+    M --> G3{"Gate 3: Human Review\nForgejo Merge & Next Phase"}
 ```
+
+> **Forgejo vs GitHub 運用:** Issue 管理・承認・エスカレーション・知識還元報告は GitHub（`tellkunworking-dotcom/mlx-qwen4-edge`）、コード Push・CI・PR マージの正本は Forgejo とする。Forgejo PR 本文は Push Mirror で GitHub に同期されないため、PR 作成時に必須 4 セクションを対応 GitHub Issue へコメント転記する（スキル `pr-return`）。
 
 ---
 
@@ -109,11 +113,24 @@ src/mlx_qwen4_edge/
 tests/
 ├── conftest.py            # 小規模ダミー Qwen4 構造（hidden=64, experts=8, layers=2 等）フィクスチャ
 ├── test_streaming_mem.py  # ストリーミング解放・ピークメモリ上限ガードテスト
-├── test_rotation.py       # WHT・Cayley 直交性 ||R^T R - I|| < 1e-5 & 量子化前厳密等価性テスト
+├── test_rotation.py       # WHT・Cayley 直交性 ||R^T R - I|| < 1e-5 & 量子化前厳密等価性（Hypothesis併用）
 ├── test_gptq.py           # GPTQ が RTN より層出力再構成 MSE を改善すること・誤差上限昇格の検証
 ├── test_moe_allocator.py  # 予算制約厳守・高活性 Expert 優先配分・Tiered Bucket 出力一致テスト
 └── test_e2e_dummy.py      # ダミーモデル変換 → マニフェスト生成 → 推論一致 E2E テスト
+
+formal/                    # 独立・非ブロッキング Pure Lean 4 検証（Mathlib 禁止 / Gate 1 承認後着手）
+├── BitPacking.lean        # 3-bit/group_size パッキング境界・インデックス整合性
+├── ShardCoverage.lean     # 33 シャード / 128 PLE 分割の完全被覆・重複ゼロ
+└── MoeAllocation.lean     # P0-4: MoE 混合 bit 総予算制約 & Tiered Bucket 全単射性
 ```
+
+### 3-1. 検証責務の分離（Pure Lean 4 vs `pytest` + `Hypothesis`）
+1. **Mathlib 導入禁止（Pure Lean 4 厳守）:** CT 109 の 16GB RAM を保護するため、Mathlib 依存は一切導入しない。
+2. **責務分離:**
+   - **Pure Lean 4 (`formal/`):** 離散・構造的不変条件（bit パッキング整合性、MoE 混合 bit 配分の総予算制約、Tiered Bucket 全単射性、シャード分割の網羅性）に限定する。
+   - **`pytest` + `Hypothesis` (`tests/`):** 浮動小数点誤差、直交性（`||R^T R - I||`）、GPTQ/KL 劣化、CT 109 ピーク RAM 上限を担当する。
+3. **非ブロッキング:** Phase 1 の初回実装（P0-1）・最小動作確認をブロックしない独立検証トラックとする。Antigravity が定理文（`sorry` 付き）を固定し、Claude Code は定理文を変更せず **1 定理上限 15 ターン / 15 分** で証明する。
+4. **ツールチェーン導入時期・配置先:** CT 109 への `elan`（Lean 4）導入は **Gate 1 承認後の Lean 4 証明タスク着手直前** に行い、OS 30GB ディスク圧迫防止のため必ず **`ELAN_HOME=/mnt/models/elan`** を指定する。
 
 ---
 
@@ -171,10 +188,9 @@ Gate 1 承認後、Claude Code は以下の順序でサブフェーズごとに 
 
 各サブフェーズ（P0-1〜P0-4）について以下をすべて満たし、Gate 3 で人間承認を得て次へ進む：
 
-1. **静的解析 & テスト:** CT 109 および Forgejo CI 上で `uv run ruff check .`、`pyright`、`uv run pytest` が全通過すること。
+1. **静的解析 & テスト:** CT 109 および Forgejo CI 上で `uv run ruff check .`、`pyright`、`uv run pytest`（`Hypothesis` 性質テスト含む）が全通過すること（コミット前はスキル `pre-commit-gate` 実行）。
 2. **メモリ遵守:** CT 109 上のストリーミング量子化でピーク RSS が **14.0 GiB 未満**（ログで証跡提出）であること。
-3. **数学的検証:**
-   - 回転の直交誤差 $\|R^T R - I\|_F < 10^{-5}$、量子化前フォワード等価誤差 $< 10^{-4}$。
-   - GPTQ（P0-2）が同一ビット予算の WHT-RTN（P0-1）より再構成誤差を低減していること。
-   - 自動混合 bit（P0-4）が指定メモリ予算 $M_{\text{budget}}$ を 100% 厳守していること。
-4. **実機ベンチ & 知識還元:** Mac M5 Pro 上で ADR-001 の指標（メモリ / tok/s / PPL / KL / CKA / 日本語評価）を計測して `docs/experiments/` に記録し、PR 説明に `AGENTS.md` 規定の 4 項目（TL;DR・Design & Math Mapping・Verification・Trade-offs & ADRs）を含めること。
+3. **数学的・構造的検証:**
+   - （`pytest` + `Hypothesis`）回転の直交誤差 $\|R^T R - I\|_F < 10^{-5}$、量子化前フォワード等価誤差 $< 10^{-4}$、GPTQ（P0-2）の再構成誤差改善、自動混合 bit（P0-4）の予算制約厳守。
+   - （Pure Lean 4 / 非ブロッキング独立トラック）離散・構造的不変条件（bit パッキング・シャード網羅性・Tiered Bucket 全単射・予算制約）を Mathlib なしで証明（対象タスク着手時）。
+4. **実機ベンチ & 知識還元:** Mac M5 Pro 上で ADR-001 の指標（メモリ / tok/s / PPL / KL / CKA / 日本語評価）を計測して `docs/experiments/` に記録し、スキル `pr-return` で Forgejo PR へ必須 4 セクションを記載のうえ、**対応する GitHub Issue にも知識還元サマリをコメント転記**すること。
