@@ -1,12 +1,17 @@
 <!--
-  関所 3（Gate 3）PR テンプレート（Forgejo 正本）
+  関所 2.5（Antigravity 一次レビュー）→ 関所 3（人間承認）PR テンプレート（Forgejo 正本）
   ※ Push Mirror では Forgejo PR 本文が GitHub に同期されないため、
-    PR 作成後、本テンプレートの「1〜4」の知識還元サマリを対応する GitHub Issue にもコメント転記すること。
+    PR 作成後、本テンプレートの「0〜4」を対応する GitHub Issue にも必ずコメント転記すること。
 -->
 
 ## 対応 GitHub Issue
 - GitHub Issue: `tellkunworking-dotcom/mlx-qwen4-edge#<ISSUE_NUMBER>`
 - 対象 Plan: `docs/plans/NNN-<topic>.md`
+
+## 0. Intent & Rejected Alternatives（実装意図・捨てた別案・前提仮定）【必須】
+- **なぜこの実装・設計を選んだか（変更ファイルごとの意図）:**
+- **検討して捨てた代替案と不採用理由:**
+- **実装上の前提・仮定（Assumptions / 境界条件）:**
 
 ## 1. TL;DR（3 行サマリ）
 - **何を変更したか:**
@@ -38,4 +43,4 @@
 - 今回のトレードオフ判断:
 
 ## 5. GitHub Issue 転記チェック（必須）
-- [ ] 上記 1〜4 の知識還元サマリを対応する GitHub Issue（`#<ISSUE_NUMBER>`）にコメント転記した
+- [ ] 上記 0〜4 の意図・知識還元サマリを対応する GitHub Issue（`#<ISSUE_NUMBER>`）にコメント転記し、Antigravity の Gate 2.5 一次レビュー待ちとした

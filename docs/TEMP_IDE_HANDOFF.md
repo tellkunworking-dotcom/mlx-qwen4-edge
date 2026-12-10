@@ -8,12 +8,12 @@
 
 ## 1. 現在のフェーズと厳守ルール
 
-- **現在位置:** **Stage 2 完了 → Gate 1（Plan 承認待ち）**
+- **現在位置:** **Stage 2 完了 → Gate 1（Plan 承認待ち — GitHub Issue [#1](https://github.com/tellkunworking-dotcom/mlx-qwen4-edge/issues/1) 起票済み）**
 - **厳守事項:**
   1. **Gate 1 の人間承認（LGTM）が出るまで `src/`・`tests/` のコーディングには着手しない。**
   2. モデル重み（`*.safetensors` 等）やトークン/シークレットを絶対に Git に含めない（秘密情報は `.gitignore` 済みの `.claude/settings.local.json` または CT 109 環境変数へ隔離）。
   3. 35B+ モデルを全ロードしない（CT 109 は RAM 16GB 制限・ハード上限 14GB）。
-  4. **Forgejo vs GitHub 運用:** Issue・承認・報告は GitHub（`tellkunworking-dotcom/mlx-qwen4-edge`）、コード Push・CI・PR マージ正本は Forgejo。Forgejo PR 作成時は、必須 4 セクションの知識還元サマリを対応する GitHub Issue にもコメント転記する。
+  4. **Forgejo vs GitHub 運用 & Gate 2.5（Antigravity 一次レビュー）:** Issue・承認・報告・Gate 2.5 審査結果（`PASS` / `REJECT`）はすべて GitHub（`tellkunworking-dotcom/mlx-qwen4-edge`）の同一 Issue スレッドへ集約し、コード Push・CI・PR マージ正本は Forgejo（Forgejo API 連携不要）。PR では `Intent & Rejected Alternatives` ＋ 必須 4 セクションを記載して対応 GitHub Issue へ転記し、Antigravity が `git diff` を実読して一次審査する。`REJECT` 時は全体を再走せず `BLOCKER`/`MAJOR` の該当ファイル・行番号のみピンポイント差し戻し（最大 2 回、3 回目は Gate 2 エスカレーション）。
   5. **Pure Lean 4 独立検証ルール:** ① **Mathlib 導入禁止**（16GB RAM 保護のため Pure Lean 4 厳守）、② **責務分離**（Lean 4 = 離散・構造的不変条件 / `pytest` + `Hypothesis` = 浮動小数点誤差・直交性・GPTQ/KL 劣化）、③ **非ブロッキング**（Phase 1 初回実装・最小動作確認をブロックしない独立ステップ）、④ Antigravity 定理固定・15 ターン上限。`elan` は Gate 1 承認後の証明タスク着手直前に **`ELAN_HOME=/mnt/models/elan`** で導入する。
 
 ---

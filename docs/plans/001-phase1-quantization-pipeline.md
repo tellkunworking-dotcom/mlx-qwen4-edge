@@ -1,6 +1,6 @@
 # Plan 001: Phase 1 — `Qwen4-35B-A3B` 段階的量子化パイプライン（P0-1 〜 P0-4）
 
-- **Status:** Draft（**Gate 1: 人間レビュー・承認待ち**）
+- **Status:** Draft（**Gate 1: 人間レビュー・承認待ち** — GitHub Issue: [#1](https://github.com/tellkunworking-dotcom/mlx-qwen4-edge/issues/1)）
 - **Owner (Planner / Verifier):** Antigravity
 - **Builder / Quantizer:** Claude Code（CT 109 `ml-sandbox`）
 - **Target Model:** `Qwen/Qwen4-35B-A3B`（56.82B params / 33 shards / BF16 113.65 GB）
@@ -66,7 +66,7 @@ flowchart TB
     Spin -- "rsync (rotations.safetensors)" --> RotApply
 ```
 
-### 開発・検証 3 関所フロー（サブフェーズ単位で反復）
+### 開発・検証ゲートフロー（Gate 1 → 2.5 → 3、サブフェーズ単位で反復）
 
 ```mermaid
 flowchart LR
@@ -76,12 +76,15 @@ flowchart LR
     L4 -. "タイムボックス超過" .-> G2
     C1 -. "Arch mismatch /\nRAM > 14GB / Rate limit" .-> G2{"Gate 2: Escalation\nGitHub Escalation Issue"}
     C1 --> CI["Forgejo CI\nruff + pyright + pytest/Hypothesis"]
-    CI --> PR["Forgejo PR (正本)\n+ GitHub Issue へ 4項目転記"]
-    PR --> M["Antigravity (Mac)\nM5 Pro 実機ベンチ & 記録"]
+    CI --> PR["Forgejo PR (正本)\nIntent + 4項目を GitHub Issue 転記"]
+    PR --> G25{"Gate 2.5: Antigravity Review\ngit diff 実読 + 意図・数式・メモリ審査"}
+    G25 -- "REJECT (BLOCKER/MAJOR)\n該当ファイル/行のみピンポイント修正\n(上限2回)" --> C1
+    G25 -- "2回超過 / 設計矛盾" --> G2
+    G25 -- "PASS (GitHub Issue 記録)" --> M["Antigravity (Mac)\nM5 Pro 実機ベンチ & 記録"]
     M --> G3{"Gate 3: Human Review\nForgejo Merge & Next Phase"}
 ```
 
-> **Forgejo vs GitHub 運用:** Issue 管理・承認・エスカレーション・知識還元報告は GitHub（`tellkunworking-dotcom/mlx-qwen4-edge`）、コード Push・CI・PR マージの正本は Forgejo とする。Forgejo PR 本文は Push Mirror で GitHub に同期されないため、PR 作成時に必須 4 セクションを対応 GitHub Issue へコメント転記する（スキル `pr-return`）。
+> **Forgejo vs GitHub 運用:** Issue 管理・承認・エスカレーション・Gate 2.5 レビュー/却下履歴・知識還元報告はすべて GitHub（`tellkunworking-dotcom/mlx-qwen4-edge`）の同一 Issue スレッドへ集約し、コード Push・CI・PR マージの正本は Forgejo とする（Forgejo API 連携不要）。PR 作成時は必須項目（Intent & Rejected Alternatives ＋ 4 セクション）を対応 GitHub Issue へコメント転記する（スキル `pr-return`）。
 
 ---
 
@@ -193,4 +196,4 @@ Gate 1 承認後、Claude Code は以下の順序でサブフェーズごとに 
 3. **数学的・構造的検証:**
    - （`pytest` + `Hypothesis`）回転の直交誤差 $\|R^T R - I\|_F < 10^{-5}$、量子化前フォワード等価誤差 $< 10^{-4}$、GPTQ（P0-2）の再構成誤差改善、自動混合 bit（P0-4）の予算制約厳守。
    - （Pure Lean 4 / 非ブロッキング独立トラック）離散・構造的不変条件（bit パッキング・シャード網羅性・Tiered Bucket 全単射・予算制約）を Mathlib なしで証明（対象タスク着手時）。
-4. **実機ベンチ & 知識還元:** Mac M5 Pro 上で ADR-001 の指標（メモリ / tok/s / PPL / KL / CKA / 日本語評価）を計測して `docs/experiments/` に記録し、スキル `pr-return` で Forgejo PR へ必須 4 セクションを記載のうえ、**対応する GitHub Issue にも知識還元サマリをコメント転記**すること。
+4. **Gate 2.5 一次審査 & 実機ベンチ & 知識還元:** スキル `pr-return` で Forgejo PR へ必須項目（Intent & Rejected Alternatives ＋ 4 セクション）を記載し対応 GitHub Issue へ転記したのち、Antigravity による **Gate 2.5 一次レビュー（`PASS` / `REJECT`、最大 2 回ピンポイント差し戻し）** を通過すること。その後 Mac M5 Pro 上で ADR-001 の指標を計測して `docs/experiments/` に記録し、同一 GitHub Issue 上で Gate 3 承認を得る。

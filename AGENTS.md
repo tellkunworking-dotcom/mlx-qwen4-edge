@@ -30,15 +30,20 @@
 - **Two-Tier Planning**:
   - `Antigravity` creates Macro Plans in `docs/plans/NNN-<topic>.md` (1 feature/phase per plan, mandatory Mermaid diagram, memory budget, and Done Criteria).
   - `Claude Code` breaks approved Macro Plans into micro-commits (1 logical unit / ~100-300 LOC diff per commit).
-- **Human-in-the-Loop Gates**:
-  - Gate 1 (Pre-code): Human approves `docs/plans/NNN-*.md`.
-  - Gate 2 (Mid-code): Claude Code halts and escalates ONLY on architecture mismatch, RAM > 14GB risk, or rate limit.
-  - Gate 3 (Post-PR): Human reviews PR summary + benchmark results before merging and unlocking the next phase.
+- **Human-in-the-Loop & Pre-Gate 3 Review Gates**:
+  - **Gate 1 (Pre-code)**: Human approves `docs/plans/NNN-*.md` on the corresponding GitHub Macro Plan Issue.
+  - **Gate 2 (Mid-code)**: Claude Code halts and escalates ONLY on architecture mismatch, RAM > 14GB risk, 5h rate limit, or Pure Lean 4 15-turn cap exceeded.
+  - **Gate 2.5 (Antigravity Pre-Human Review & Rejection Loop)**: Before escalating a PR to human Gate 3, Antigravity inspects the actual `git diff` against `origin/main` plus Claude Code's stated intent/verification, and posts either `PASS (READY_FOR_GATE3)` or `REJECT (REQUEST_CHANGES)` on the **same GitHub Issue thread** (no Forgejo API integration required).
+    - **Rejection Criteria (`REJECT`)**: (1) unapproved deviation from the Plan, (2) math/sign/transpose/scaling mismatch vs `docs/math-foundations.md`, (3) CT 109 RAM > 14GB / memory leak / weight or secret mishandling risk, (4) missing rationale or superficial tests not checking invariants/boundaries, (5) Pure Lean 4 rule violation (Mathlib import or altered theorem statement).
+    - **Pinpoint Rework Rule (Rate-Limit Conservation)**: On `REJECT`, Antigravity must NOT ask `claude -p` to re-run the entire task from scratch; instead pass **only the `BLOCKER` / `MAJOR` findings with exact file paths and line numbers** for targeted fixes.
+    - **Loop Cap**: Maximum **2 consecutive rejections** per PR. On a 3rd failure (or design contradiction), halt immediately and escalate to **Gate 2 (Human Escalation)**.
+  - **Gate 3 (Post-Review)**: Human reviews Antigravity's PASS summary + Mac M5 Pro benchmark results on the GitHub Issue before merging the PR on Forgejo and unlocking the next phase.
 - **PR Knowledge Return (Mandatory PR Template)**:
   Every PR description must include:
+  0. **Intent & Rejected Alternatives**: Why this implementation/design was chosen, which alternatives were rejected and why, and explicit assumptions.
   1. **TL;DR (3 lines)**: What changed and key metric delta.
   2. **Design & Math Mapping**: Intuitive explanation linking the mathematical concept (`docs/math-foundations.md`) to the implemented functions.
-  3. **Verification**: `ruff`/`pytest` status, CT 109 peak RAM, and Mac M5 Pro benchmark numbers.
+  3. **Verification**: `ruff`/`pyright`/`pytest` status, CT 109 peak RAM, and Mac M5 Pro benchmark numbers.
   4. **Trade-offs & ADRs**: Links to `docs/decisions/` or `docs/experiments/`.
 
 ## 5. Forgejo vs GitHub Operations & Issue Sync Rules
@@ -46,7 +51,8 @@
   - **GitHub (`tellkunworking-dotcom/mlx-qwen4-edge`)**: Issue 管理・マクロプラン承認（Gate 1）・異常エスカレーション（Gate 2）・進捗報告（Gate 3）。テンプレートは `.github/ISSUE_TEMPLATE/` を使用する。
   - **Forgejo (`http://192.168.1.204:3000/terukun/mlx-qwen4-edge.git`)**: コード Push・CI 実行・PR 作成および `main` マージの正本（GitHub へは一方向 Push Mirror。GitHub 側での PR マージは禁止）。PR テンプレートは `.forgejo/PULL_REQUEST_TEMPLATE.md` を使用する。
 - **Mandatory PR-to-Issue Knowledge Sync**:
-  - Push Mirror では Forgejo PR の本文・コメントが GitHub に同期されないため、**Forgejo で PR を作成したら、必須 4 セクションの知識還元サマリを対応する GitHub Issue にも必ずコメント転記する**。
+  - Push Mirror では Forgejo PR の本文・コメントが GitHub に同期されないため、**Forgejo で PR を作成したら、必須項目（Intent & Rejected Alternatives ＋ 4 セクション）の知識還元サマリを対応する GitHub Issue にも必ずコメント転記する**。
+  - **Gate 2.5（Antigravity 一次レビュー）の審査結果（`REJECT` 指摘・再提出・最終 `PASS` 所見）もすべて同じ GitHub Issue スレッド上へ集約記録する**（Forgejo API 連携は不要）。
 
 ## 6. Formal Verification Rules (Pure Lean 4 + Hypothesis)
 コアロジックの設計手戻りを防ぐため、任意・独立の形式検証ステップとして Pure Lean 4 を併用する。以下の制約を厳守すること：
