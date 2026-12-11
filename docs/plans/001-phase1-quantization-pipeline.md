@@ -1,6 +1,6 @@
 # Plan 001: Phase 1 — `Qwen4-35B-A3B` 段階的量子化パイプライン（P0-1 〜 P0-4）
 
-- **Status:** Draft（**Gate 1: 人間レビュー・承認待ち** — GitHub Issue: [#1](https://github.com/tellkunworking-dotcom/mlx-qwen4-edge/issues/1)）
+- **Status:** Approved（**Gate 1 承認済み: 2026-12-12** — GitHub Issue: [#1](https://github.com/tellkunworking-dotcom/mlx-qwen4-edge/issues/1)）
 - **Owner (Planner / Verifier):** Antigravity
 - **Builder / Quantizer:** Claude Code（CT 109 `ml-sandbox`）
 - **Target Model:** `Qwen/Qwen4-35B-A3B`（56.82B params / 33 shards / BF16 113.65 GB）
@@ -18,13 +18,25 @@
 Apple MLX 上で `Qwen4-35B-A3B` を **20–24 GiB 帯（既存 4-bit 比 10–13 GiB 削減）** へ圧縮しつつ、4-bit ベースライン比の量子化劣化を極小化（ADR-001 の G-RL-1〜G-RL-4 水準を目標）する再現可能な量子化・推論パイプラインを構築する。
 
 ### 段階構成（P0-1 → P0-4）
-1. **P0-1（基盤 + WHT + 3-bit）:** CT 109 向け層/テンソル単位ストリーミング変換基盤 ＋ WHT 局所厳密回転（$R_{\text{in}}, R_{\text{mid}}$）＋ 一律 3-bit（繊細層 8-bit/BF16）＋ Mac 推論ラッパー。
-2. **P0-2（GPTQ 誤差保証）:** Mac キャリブレーションで収集した層別ヘッセ統計 $H = X^T X$ を用い、CT 109 で Cholesky 逐次誤差補償と層別再構成誤差上限 $\mathcal{E}_{\text{layer}} \le \tau_{\max}$ チェックを統合。
-3. **P0-3（SpinQuant vs WHT 比較）:** Mac GPU 上で Cayley SGD により $R_{\text{in}}, R_{\text{mid}}$ を学習（WHT 初期化）し、WHT と直接比較検証。
-4. **P0-4（MoE 活性ベース全自動混合 bit + PLE 最適化）:** 256 Experts × 40 層のルーティング活性・感度に基づく自動 2/3/4-bit 配分ソルバー ＋ Tiered Bucket `SwitchLinear` ＋ N-gram PLE（20.48B）の 2-bit / mmap 比較。
+1. **P0-1（基盤 + WHT + 3-bit）:** CT 109 向け層/テンソル単位ストリーミング変換基盤 ＋ WHT 局所厳密回転（MoE 側 $R_{\text{in}}, R_{\text{mid}}$）＋ 一律 3-bit（繊細層 8-bit/BF16 保護、PLE 128 シャードは推論整合リスク切り分けのため P0-1 では回転なし 3-bit）＋ Mac 推論ラッパー。
+2. **P0-2（GPTQ 誤差保証）:** Mac キャリブレーションで収集した層別ヘッセ統計（`gate/up_proj` は未回転空間の層共有 $H_0$ 保存で P0-3 再利用可、`down_proj` は Expert 別 $H^{(e)}$ ＋低サンプル $N_e < 512$ 向け減衰強化）を用い、CT 109 で Cholesky 逐次誤差補償と層別再構成誤差上限 $\mathcal{E}_{\text{layer}} \le \tau_{\max}$ チェックを統合。
+3. **P0-3（SpinQuant vs WHT 比較）:** Mac GPU 上で Cayley SGD により回転行列を学習（WHT 初期化）し、WHT と直接比較検証。デコード帯域コストを抑えるため **$R_{\text{mid}} \in O(512)$ フル学習 ＋ $R_{\text{in}} \in O(2048)$ は WHT 固定またはブロック対角合成 $R_{\text{blk}} H_{2048}$** を第一候補とする。
+4. **P0-4（MoE 活性ベース全自動混合 bit + PLE 最適化）:** 256 Experts × 40 層のルーティング活性・感度に基づく自動 2/3/4-bit 配分ソルバー ＋ Tiered Bucket `SwitchLinear`（bit 幅ごとに Expert をバケット化し `sorted_indices=True` 付き `mx.gather_qmm` で実行）＋ N-gram PLE（20.48B）の 2-bit / mmap / WHT 適用可否の比較。
 
-### 非スコープ（Phase 1 では行わない）
-- P1（日本語特化小型モデル連携 A/B 案）、P2（ANE ドラフト投機デコード）、P3（KV 圧縮/動的スキップ）、条件付き非ユークリッド空間 RL（ADR-001 のゲート判定後に別プランを起票）。
+### Phase 1 推論・メモリ実行設計方針（スコープ肥大化防止）
+- **ワーキングセットの固定（Mac 実機ベンチマーク）:** Mac（M5 Pro 48GB）側の推論・ベンチマークスクリプトに `mx.set_wired_limit()` を組み込み、IDE 併用時のメモリ圧縮・スワップによる tok/s 劣化を防ぐ（必要に応じ macOS 側 `iogpu.wired_limit_mb` の設定前提を明記、詳細は §4-2 および [ADR-002 §5](../decisions/002-compute-split-and-quant-architecture.md)）。
+- **Attention 実装（自作禁止・標準利用）:** Flash Attention 相当の最適化は MLX 標準の `mx.fast.scaled_dot_product_attention`（SDPA）をそのまま利用し、Phase 1 での独自カーネル実装は行わない。
+- **混合 bit MoE の実行ベースライン:** `mx.gather_qmm` が単一テンソル内で単一 bit 幅を前提とする制約を踏まえ、Phase 1 では 256 Experts を bit 幅（2/3/4-bit）ごとに最大 3 バケットへ再配置し、**`sorted_indices=True` 付き `mx.gather_qmm`** で実行するベースライン設計に徹する。
+
+### 非スコープ / Phase 2（Plan 002 以降）へ切り出す事項
+Phase 1 の実装対象には含めず、ロードマップ上の次フェーズ以降として切り出す：
+- **Phase 2（推論カーネル＆メモリ最適化 / Plan 002 以降）:**
+  - **Fused MoE / MMQ カスタム Metal カーネル:** `mx.fast.metal_kernel()` を用い、WHT 逆回転と混合 bit MMQ / MoE を融合してメモリアクセスを削減する専用カーネルの検証・実装。
+  - **KV キャッシュ量子化:** `kv_bits` / `kv_group_size` による KV キャッシュ量子化、および WHT / SpinQuant の直交回転を K/V 側へ拡張する検証（長文推論の帯域削減に加え、条件付きフェーズである **非ユークリッド空間 RL の複数軌道ロールアウト時メモリ削減基盤** として位置づける）。
+- **その他後続フェーズ:** P1（日本語特化小型モデル連携 A/B 案）、P2（GPU＋ANE ドラフト投機デコード）、P3（動的レイヤスキップ）、条件付き非ユークリッド空間 RL（ADR-001 のゲート判定後に別プランを起票）。
+
+### 明示的 Non-Goals（不採用判断）
+- **テンソル単位の CPU / GPU 異種デバイス配置は不採用:** M5 Pro 48GB は UMA（統一メモリ）であり、35B 量子化モデル（コア MoE＋繊細層 約 13–16 GiB、PLE 込み 20–24 GiB）が GPU 側に十分収まるため、コールドな Expert を CPU へ逃がしてもメモリ帯域が増えず、演算性能低下と同期オーバーヘッドで逆効果になる。将来（Phase 2〜3）に異種デバイスを活用する場合は、テンソル分割ではなく **GPU（ターゲットモデル）＋ ANE（投機デコード用 Draft モデル等）のモデル単位分業** に限定する（[ADR-002 §5](../decisions/002-compute-split-and-quant-architecture.md)）。
 
 ---
 
@@ -52,7 +64,7 @@ flowchart TB
         direction TB
         Calib["Calibration Forward Runner\nCollect H=X^T X & MoE Routing Activity"]
         Spin["SpinQuant Cayley Trainer (Metal GPU)\nOptimize R_in, R_mid from WHT Init"]
-        Infer["Custom MLX Inference Wrapper\nRotatedMoE + TieredBucketSwitchLinear"]
+        Infer["Custom MLX Inference Wrapper\nStandard SDPA + RotatedMoE + TieredBucket(sorted_indices=True)\n+ mx.set_wired_limit()"]
         Bench["Benchmark & Gate Evaluator\nMemory / tok/s / PPL / KL / CKA / JA Judge"]
 
         Calib --> Spin
@@ -106,8 +118,8 @@ src/mlx_qwen4_edge/
 │   ├── gptq.py            # P0-2: Cholesky 逆ヘッセ補償 + 層別相対誤差上限チェック（§3-3）
 │   └── moe_allocator.py   # P0-4: 活性頻度×感度による 2/3/4-bit 自動配分ソルバー（§4-2）
 ├── runtime/
-│   ├── rotated_moe.py     # Mac 推論用: 局所回転付き SwitchLinear ラッパー
-│   ├── tiered_moe.py      # P0-4 推論用: Tiered Bucket SwitchLinear（最大 3 回 gather_qmm）
+│   ├── rotated_moe.py     # Mac 推論用: 局所回転付き SwitchLinear ラッパー（Attention は標準 SDPA 利用）
+│   ├── tiered_moe.py      # P0-4 推論用: Tiered Bucket SwitchLinear（最大 3 回 sorted_indices=True gather_qmm）
 │   └── ple_loader.py      # P0-4 推論用: 128 分割 PLE 量子化ロード / mmap 切替
 ├── calibration/
 │   └── collect_stats.py   # Mac 実行用: キャリブレーション順伝播での H 統計・MoE 活性収集
@@ -157,6 +169,7 @@ formal/                    # 独立・非ブロッキング Pure Lean 4 検証�
 ### 4-2. MacBook Pro（M5 Pro / 48 GiB Unified Memory）
 - **P0-1 / P0-2 / P0-3 目標:** モデル常駐 **~26.6 GiB**（PLE 3-bit 常駐、Vision 除外）、4K〜32K 推論ピーク **< 32 GiB**。
 - **P0-4 目標:** モデル常駐 **20–24 GiB**（MoE 自動混合平均 ~2.7 bit ＋ PLE 2-bit/g128 または mmap）、長コンテキスト / P1 / P2 / 条件付き RL 余白 **24 GiB 以上** を確保。
+- **ワーキングセット固定（必須ベンチ条件）:** Mac 実機推論・ベンチマークスクリプトでは `mx.set_wired_limit()`（`mx.metal.device_info()["max_recommended_working_set_size"]` を基準に設定し終了時復元）を組み込み、IDE 併用時のメモリ圧縮・スワップによる tok/s 劣化を防ぐ。デフォルト上限（RAM の約 66–75%）を超える計測が必要な場合は、事前に `sudo sysctl iogpu.wired_limit_mb=<MB>`（例: `36864`〜`40960`）を設定した上で実行し、設定値を実験ログへ明記する。
 
 ---
 
@@ -165,11 +178,11 @@ formal/                    # 独立・非ブロッキング Pure Lean 4 検証�
 Gate 1 承認後、Claude Code は以下の順序でサブフェーズごとに PR を作成する（1 サブフェーズ = 1 PR、または P0-1 を 2 PR に分割可）。
 
 ### Sub-phase P0-1（基盤 + WHT + 一律 3-bit）
-1. `feat(config): add Pydantic quantization policy and manifest schemas`
+1. `feat(config): add package build config, dev deps (hypothesis/psutil), and Pydantic quantization schemas`
 2. `feat(streaming): implement shard-by-shard tensor streaming with 14GB RSS guard`
-3. `feat(rotation): implement local exact WHT rotation for MoE and PLE weights`
-4. `feat(quant): implement mixed-precision affine 3-bit/8-bit quantizer for Qwen4 layout`
-5. `feat(runtime): add RotatedSwitchLinear wrapper and dummy E2E verification tests`
+3. `feat(rotation): implement local exact WHT rotation for MoE weights and activations`
+4. `feat(quant): implement mixed-precision affine 3-bit/8-bit quantizer for Qwen4 layout (PLE unrotated 3-bit)`
+5. `feat(runtime): add RotatedSwitchLinear wrapper (standard SDPA + wired_limit helper) and dummy E2E tests`
 
 ### Sub-phase P0-2（GPTQ 誤差保証）
 6. `feat(calib): add streaming Hessian H=X^T X collector for Mac calibration runs`
@@ -183,7 +196,7 @@ Gate 1 承認後、Claude Code は以下の順序でサブフェーズごとに 
 ### Sub-phase P0-4（MoE 活性自動混合 bit + PLE 最適化）
 11. `feat(calib): add MoE routing frequency and gate-energy activity logger`
 12. `feat(alloc): implement MCKP greedy auto mixed-bit (2/3/4-bit) solver per expert`
-13. `feat(runtime): implement TieredBucketSwitchLinear (max 3 gather_qmm calls) and PLE mmap/2-bit option`
+13. `feat(runtime): implement TieredBucketSwitchLinear (max 3 sorted_indices=True gather_qmm calls) and PLE mmap/2-bit option`
 
 ---
 
@@ -196,4 +209,4 @@ Gate 1 承認後、Claude Code は以下の順序でサブフェーズごとに 
 3. **数学的・構造的検証:**
    - （`pytest` + `Hypothesis`）回転の直交誤差 $\|R^T R - I\|_F < 10^{-5}$、量子化前フォワード等価誤差 $< 10^{-4}$、GPTQ（P0-2）の再構成誤差改善、自動混合 bit（P0-4）の予算制約厳守。
    - （Pure Lean 4 / 非ブロッキング独立トラック）離散・構造的不変条件（bit パッキング・シャード網羅性・Tiered Bucket 全単射・予算制約）を Mathlib なしで証明（対象タスク着手時）。
-4. **Gate 2.5 一次審査 & 実機ベンチ & 知識還元:** スキル `pr-return` で Forgejo PR へ必須項目（Intent & Rejected Alternatives ＋ 4 セクション）を記載し対応 GitHub Issue へ転記したのち、Antigravity による **Gate 2.5 一次レビュー（`PASS` / `REJECT`、最大 2 回ピンポイント差し戻し）** を通過すること。その後 Mac M5 Pro 上で ADR-001 の指標を計測して `docs/experiments/` に記録し、同一 GitHub Issue 上で Gate 3 承認を得る。
+4. **Gate 2.5 一次審査 & 実機ベンチ & 知識還元:** スキル `pr-return` で Forgejo PR へ必須項目（Intent & Rejected Alternatives ＋ 4 セクション）を記載し対応 GitHub Issue へ転記したのち、Antigravity による **Gate 2.5 一次レビュー（`PASS` / `REJECT`、最大 2 回ピンポイント差し戻し）** を通過すること。その後 Mac M5 Pro 上で `mx.set_wired_limit()` 有効下にて ADR-001 の指標を計測して `docs/experiments/` に記録し、同一 GitHub Issue 上で Gate 3 承認を得る。

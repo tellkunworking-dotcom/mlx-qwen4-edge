@@ -1,6 +1,6 @@
 # ADR-002: CT 109 / Mac 計算分担および Qwen4 量子化アーキテクチャ選定
 
-- **Status:** Proposed（Gate 1 レビュー待ち）
+- **Status:** Accepted（Gate 1 承認済み: 2026-12-12）
 - **Date:** 2026-12-10
 - **Author:** Antigravity
 - **Related:** [001-qwen4-architecture-audit.md](../experiments/001-qwen4-architecture-audit.md), [math-foundations.md](../math-foundations.md)
@@ -27,8 +27,8 @@ P0 の拡張により、データフリーな WHT（P0-1）だけでなく、**�
 | 実装・`ruff`/`pyright`/`pytest`・ダミー小規模モデル E2E 検証 | **CT 109** | 16GB 制約下で常に安全性を検証可能 | Git（Forgejo / GitHub） |
 | **P0-1:** WHT + 3-bit 層単位ストリーミング変換 | **CT 109** | データフリー・最大単一テンソル 1.07 GB（ピーク < 6 GB） | `/mnt/models/quantized/p0-1-wht3b/` → `rsync` → Mac |
 | **P0-2/P0-4:** キャリブレーション順伝播（層別 $H = X^T X$ 統計 & Expert ルーティング活性ログ収集） | **Mac (M5 Pro GPU)** | 既存 4-bit（~33 GB）または P0-1 モデルを使い Metal GPU で数分〜十数分で全 40 層の統計を収集可能 | `stats/layer_{00..39}_hessian.npz`, `stats/moe_activity.json` → `rsync` → CT 109 |
-| **P0-2:** 層別 GPTQ（Cholesky 誤差補償＋誤差上限検証＋3-bit パッキング） | **CT 109** | $H_{2048 \times 2048}$ は FP32 で 16 MB、$H_{512 \times 512}$ は 1 MB のみ。1 層ずつ読込・補償・保存でピーク < 6 GB | `/mnt/models/quantized/p0-2-wht-gptq/` → `rsync` → Mac |
-| **P0-3:** SpinQuant 回転行列 $R_{\text{in}}, R_{\text{mid}}$ の Cayley 最適化 | **Mac (M5 Pro GPU)** | 勾配計算・STE 最適化を Metal GPU で高速実行（$R$ のサイズは層あたり数 MB のみ） | `stats/spinquant_rotations.safetensors` → `rsync` → CT 109 |
+| **P0-2:** 層別 GPTQ（Cholesky 誤差補償＋誤差上限検証＋3-bit パッキング） | **CT 109** | `gate/up_proj` は未回転空間の層共有 $H_0$（16 MB/層、P0-3 へ $\tilde{H}=R^T H_0 R$ 再利用可）、`down_proj` は Expert 別 $H^{(e)}_{512\times 512}$（256 MB/層、低サンプル $N_e < 512$ 向け強減衰/フォールバック）。1 層ずつ処理でピーク < 6 GB | `/mnt/models/quantized/p0-2-wht-gptq/` → `rsync` → Mac |
+| **P0-3:** SpinQuant 回転行列 $R_{\text{in}}, R_{\text{mid}}$ の Cayley 最適化 | **Mac (M5 Pro GPU)** | 勾配計算・STE 最適化を Metal GPU で高速実行。デコード帯域コスト抑制のため **$R_{\text{mid}}(512)$ フル学習 ＋ $R_{\text{in}}(2048)$ は WHT 固定またはブロック対角合成 $R_{\text{blk}} H_{2048}$** を第一候補とする | `stats/spinquant_rotations.safetensors` → `rsync` → CT 109 |
 | **P0-4:** 混合 bit 自動配分ソルバー実行 & Tiered Bucket パッキング | **CT 109** | 10,240 Experts の最適化は CPU で < 1 秒、層別パッキングもピーク < 6 GB | `/mnt/models/quantized/p0-4-auto-mixed/` → `rsync` → Mac |
 | 全実機推論・PPL / KL / CKA / 日本語 LLM-as-a-Judge ベンチマーク | **Mac (M5 Pro GPU)** | 最終ターゲット環境での実測 | `docs/experiments/NNN-*.md` |
 
@@ -57,13 +57,35 @@ P0 の拡張により、データフリーな WHT（P0-1）だけでなく、**�
   - `bucket_3bit`: 標準 Expert 群（`bits=3`, `group_size=64`）
   - `bucket_2bit`: 低活性・低感度 Expert 群（`bits=2`, `group_size=64`）
   - メタデータ: `expert_to_bucket [256]`, `expert_to_local_idx [256]`
-- 推論時は Top-8 選択インデックスを各バケットに振り分け、空でないバケットのみ最大 3 回 `mx.gather_qmm` を実行して合算する。
-- **利点:** Expert ごとに 256 個の別テンソルを回すことなく、MLX 標準の fused Metal カーネル（`gather_qmm`）をそのまま活用でき、推論スループット低下を最小化できる。
+- 推論時は Top-8 選択インデックスを各バケットに振り分け、空でないバケットのみ最大 3 回 **`sorted_indices=True` 付き `mx.gather_qmm`** を実行して合算する。
+- **利点:** Expert ごとに 256 個の別テンソルを回すことなく、MLX 標準の fused Metal カーネル（`gather_qmm` のソート済みインデックス最適化パス）をそのまま活用でき、Phase 1 のベースラインとして実装複雑度とスループット低下を最小化できる。
+- **Phase 2 への切り出し:** WHT 逆回転と混合 bit MMQ / MoE を 1 カーネルへ融合する `mx.fast.metal_kernel()` カスタム実装は Phase 1 に含めず、Phase 2（Plan 002 以降）で検証する。
 
 ---
 
 ## 4. 決定 4: 20.48B N-gram PLE テーブルの圧縮・ロード方針
 
 実測監査により、Layer 1 の `ngram_embedding.shard_{0..127}.weight`（各 `[1250028, 128]`, 320 MB）が **全体の 36.0%（BF16 40.96 GB）** を占めることが判明した。
-- **P0-1〜P0-3:** まずは全 128 シャードを 1 シャードずつストリーミング量子化（WHT 128 次元 + 3-bit `group_size=64` → 計 **9.0 GB** 常駐）し、推論速度と精度の基準線を計測する。
-- **P0-4 拡張比較:** ① 2-bit / `group_size=128`（**5.8 GB** 常駐）と ② `mmap` ベース（オンデマンド行フェッチ、常駐 ~1–2 GB）をベンチマーク比較し、ADR-001 の G-RL-4（総常駐 $\le 24\text{ GiB}$）と decode tok/s の最適バランスを採用する。
+- **P0-1〜P0-3:** まずは推論側逆回転の整合リスクを切り分けるため、全 128 シャードを 1 シャードずつ **回転なし 3-bit `group_size=64`**（計 **~9.0 GB** 常駐）でストリーミング量子化し、推論速度と精度の基準線を計測する。
+- **P0-4 拡張比較:** ① 2-bit / `group_size=128`（**5.8 GB** 常駐）、② `mmap` ベース（オンデマンド行フェッチ、常駐 ~1–2 GB）、③ `mlx-lm` の `qwen4_moe` PLE 計算グラフ確認に基づく WHT 128 次元適用可否をベンチマーク比較し、ADR-001 の G-RL-4（総常駐 $\le 24\text{ GiB}$）と decode tok/s の最適バランスを採用する。
+
+---
+
+## 5. 決定 5: Mac 推論実行方針・Phase 2 切り出し境界および明示的 Non-Goal
+
+### 5-1. Phase 1 で採用する推論・メモリ実行方針
+1. **ワーキングセット固定（`mx.set_wired_limit()`）:**
+   - Mac（M5 Pro 48GB）側の推論・ベンチマークスクリプトに `mx.set_wired_limit()` を組み込み、Antigravity / IDE 併用時の macOS メモリ圧縮・スワップによる tok/s 劣化を防ぐ。
+   - デフォルト wired 上限を超える大きなワーキングセットを固定する必要がある場合は、事前設定として `sudo sysctl iogpu.wired_limit_mb=<MB>`（例: `36864`〜`40960`）を適用し、実験ログに設定値を記録する。
+2. **Attention 実装（自作禁止・標準利用）:**
+   - Flash Attention 相当の最適化は MLX 標準の `mx.fast.scaled_dot_product_attention`（SDPA）をそのまま利用し、Phase 1 での独自カーネル実装は行わない。
+
+### 5-2. Phase 2（Plan 002 以降）へ切り出す最適化
+- **Fused MoE / MMQ カスタム Metal カーネル:** `mx.fast.metal_kernel()` により WHT 逆回転と混合 bit MMQ / MoE を融合してメモリアクセスを削減する専用カーネルの検証・実装。
+- **KV キャッシュ量子化:** `kv_bits` / `kv_group_size` による KV 量子化、および WHT / SpinQuant の直交回転を K/V 側へ拡張する検証。長文推論のメモリ帯域削減に加え、条件付き **非ユークリッド空間 RL（複数軌道のロールアウト時）のメモリ削減基盤** として位置づける。
+
+### 5-3. 明示的 Non-Goal（不採用判断）
+- **テンソル単位の CPU / GPU 異種デバイス配置は不採用:**
+  - M5 Pro 48GB は UMA（統一メモリ）であり、35B 量子化モデル（コア MoE＋繊細層 約 13–16 GiB、PLE 込み 20–24 GiB）が GPU 側に十分収まる。
+  - コールドな Expert を CPU へ逃がしても物理メモリ帯域は増えず、CPU 側の演算性能低下と CPU↔GPU 同期オーバーヘッドによってむしろ推論性能が悪化する。
+  - 将来（Phase 2〜3）に異種デバイスを活用する場合は、テンソル分割ではなく **GPU（ターゲットモデル）＋ ANE（投機デコード用 Draft モデル等）のモデル単位分業** に限定する。

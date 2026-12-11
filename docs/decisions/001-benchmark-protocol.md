@@ -1,6 +1,6 @@
 # ADR-001: ベンチマーク評価プロトコルおよび条件付き非ユークリッド空間 RL 発動ゲート
 
-- **Status:** Proposed（Gate 1 レビュー待ち）
+- **Status:** Accepted（Gate 1 承認済み: 2026-12-12）
 - **Date:** 2026-12-10
 - **Author:** Antigravity
 
@@ -19,7 +19,7 @@
 
 | ID | 構成 | 役割 |
 | :--- | :--- | :--- |
-| **B0** | `mlx-community/Qwen4-35B-A3B-4bit` または `unsloth/Qwen4-35B-A3B-MLX-4bit` | **高精度・実運用ベースライン**（約 32–34 GB） |
+| **B0** | `unsloth/Qwen4-35B-A3B-MLX-4bit`（単一固定） | **高精度・実運用ベースライン**（約 32–34 GB、比較一貫性のため単一モデルに固定） |
 | **B1** | 素の 3-bit 量子化（`mx.quantize(..., bits=3)`、回転・GPTQ なし） | **劣化下限ベースライン**（手法の純粋な改善幅を測る基準） |
 | **E1 (P0-1)** | WHT（`mx.hadamard_transform`）＋ 一律 3-bit（繊細層 8-bit/BF16） | Phase 1 ベースライン |
 | **E2 (P0-2)** | WHT ＋ **GPTQ** ＋ 3-bit | 誤差補償の単独効果検証 |
@@ -31,6 +31,7 @@
 ## 3. 定量評価指標
 
 ### 3-1. システム効率（メモリ・速度）
+- **共通実行条件（ワーキングセット固定）:** 全計測は `mx.set_wired_limit()` を組み込んだベンチマークスクリプトで実行し、IDE 併用時のメモリ圧縮・スワップによる tok/s 劣化を排除する（必要に応じ `sysctl iogpu.wired_limit_mb` の設定値を実験ログへ併記）。
 - **常駐 RSS / ピーク Unified Memory（GiB）:** モデルロード直後、4K / 32K / 128K コンテキスト生成時のピーク値（`mx.get_peak_memory()` および macOS `footprint` / `vm_stat`）。
 - **TTFT（ms）:** 4K / 32K 入力時の初回トークン遅延。
 - **スループット（tok/s）:** Prompt eval 速度および Decode 生成速度（512 tokens 生成 × 3 回中央値）。
@@ -46,6 +47,8 @@
    - 固定プロンプト 128 件（日・英・コード・推論）に対するトークン単位の平均 KL ダイバージェンスおよび Top-1 / Top-5 一致率。
 3. **中間表現歪み（Representation Distortion）:**
    - 最終層（Layer 39）および中間代表層（Layer 10, 20, 30）の隠れ状態について、参照モデルとの **平均コサイン類似度** および **Linear CKA（Centered Kernel Alignment）** を算出。
+4. **48GB 環境向け 2 パス評価手順（同時ロード回避）:**
+   - `B0`（~33.5 GiB）と `E1〜E4`（~20–26 GiB）は 48GB 上に同時ロード不可のため、**Pass 1** で `B0` の評価対象トークン（計 ~2,048 tokens 分の FP16 フルロジット ≒ 1.0 GB および代表層隠れ状態）をディスクへ一時ダンプ → `B0` 解放 → **Pass 2** で `E1〜E4` をロードし、温度 $T=1.0$ の厳密 logsumexp によるトークン平均 KL・Cosine・CKA を算出する。
 
 ### 3-3. 下流タスク・日本語性能（P0 監視 & P1 A/B 比較共通）
 1. **公開ベンチマーク（再現実行サブセット）:**
