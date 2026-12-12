@@ -8,6 +8,9 @@
   ``gc.collect()`` + ``mx.clear_cache()`` before the next one is read.
 * Guard: RSS is sampled after each tensor. >= 12.0 GiB -> warning + GC,
   >= 13.5 GiB -> ``MemoryGuardError`` (Gate 2 escalation). Thresholds are injectable.
+* Disk: ``DiskGuard`` refuses to proceed below ``min_free_bytes`` (default 15 GiB) free on
+  the output filesystem; every output file is written to a dot-prefixed ``.tmp`` sibling and
+  committed with ``os.replace`` so a crash never leaves a truncated file under its final name.
 """
 
 from __future__ import annotations
@@ -16,7 +19,9 @@ import gc
 import io
 import json
 import logging
-from collections.abc import Callable, Iterator
+import os
+import shutil
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
@@ -114,6 +119,98 @@ class RSSGuard:
         return rss
 
 
+# ----------------------------------------------------------------------------- disk
+DEFAULT_MIN_FREE_BYTES = int(15.0 * GIB)
+
+
+class DiskGuardError(RuntimeError):
+    """Free space on the output filesystem fell below the floor; stop and escalate (Gate 2)."""
+
+
+def _existing_ancestor(path: Path) -> Path:
+    p = path.absolute()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return p
+
+
+def _free_bytes(path: Path) -> int:
+    return int(shutil.disk_usage(path).free)
+
+
+@dataclass
+class DiskGuard:
+    """Checks free bytes of ``path`` (or its nearest existing ancestor) before disk writes."""
+
+    min_free_bytes: int = DEFAULT_MIN_FREE_BYTES
+    usage_reader: Callable[[Path], int] = _free_bytes
+
+    def check(self, path: Path, context: str = "") -> int:
+        target = _existing_ancestor(path)
+        free = self.usage_reader(target)
+        if free < self.min_free_bytes:
+            raise DiskGuardError(
+                f"free disk {free / GIB:.2f} GiB < floor {self.min_free_bytes / GIB:.2f} GiB "
+                f"at {target} ({context or 'n/a'}); halting for Gate 2 escalation"
+            )
+        return free
+
+
+# ----------------------------------------------------------------------------- atomic io
+TMP_MARKER = ".tmp"
+
+
+def tmp_path_for(final: Path) -> Path:
+    """``dir/name.ext`` -> ``dir/.name.ext.tmp`` (``.name.tmp.safetensors`` for safetensors)."""
+    if final.suffix == ".safetensors":
+        return final.with_name(f".{final.stem}{TMP_MARKER}.safetensors")
+    return final.with_name(f".{final.name}{TMP_MARKER}")
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    tmp = tmp_path_for(path)
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def atomic_copy(src: Path, dst: Path) -> None:
+    tmp = tmp_path_for(dst)
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+
+
+def atomic_save_safetensors(
+    path: Path, arrays: Mapping[str, mx.array], metadata: dict[str, str] | None = None
+) -> None:
+    tmp = tmp_path_for(path)
+    mx.save_safetensors(str(tmp), dict(arrays), metadata=metadata)
+    os.replace(tmp, path)
+
+
+def cleanup_tmp_files(out_dir: Path) -> list[Path]:
+    """Remove leftover ``.<name>.tmp*`` files from an interrupted run; returns what was removed."""
+    if not out_dir.is_dir():
+        return []
+    removed = [
+        p
+        for p in out_dir.iterdir()
+        if p.is_file() and p.name.startswith(".") and TMP_MARKER in p.name
+    ]
+    for p in removed:
+        p.unlink()
+    return removed
+
+
+def purge_download(path: Path) -> None:
+    """Delete a downloaded file AND its symlink target (the HF cache ``blobs/`` payload)."""
+    if path.is_symlink():
+        target = Path(os.path.realpath(path))
+        path.unlink()
+        target.unlink(missing_ok=True)
+    else:
+        path.unlink(missing_ok=True)
+
+
 # ----------------------------------------------------------------------------- reading
 _NUMPY_DTYPES = frozenset({"F64", "F32", "F16", "I64", "I32", "I16", "I8", "U8", "BOOL"})
 
@@ -193,8 +290,8 @@ class ShardedSafetensorsWriter:
     def flush(self) -> None:
         if not self._buffer:
             return
-        mx.save_safetensors(
-            str(self.out_dir / self.current_file), self._buffer, metadata={"format": "mlx"}
+        atomic_save_safetensors(
+            self.out_dir / self.current_file, self._buffer, metadata={"format": "mlx"}
         )
         self._buffer = {}
         self._buffer_bytes = 0
@@ -204,7 +301,7 @@ class ShardedSafetensorsWriter:
     def close(self) -> dict[str, str]:
         self.flush()
         index = {"metadata": {"total_size": self.total_bytes}, "weight_map": self.weight_map}
-        (self.out_dir / INDEX_FILE).write_text(json.dumps(index, indent=2, sort_keys=True))
+        atomic_write_text(self.out_dir / INDEX_FILE, json.dumps(index, indent=2, sort_keys=True))
         return self.weight_map
 
     def __enter__(self) -> ShardedSafetensorsWriter:

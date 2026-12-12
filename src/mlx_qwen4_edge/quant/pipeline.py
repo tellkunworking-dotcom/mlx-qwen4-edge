@@ -7,11 +7,16 @@ holds at most ``max_shard_bytes`` of already-quantized tensors (Plan 001 §4-1).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
-from collections.abc import Iterator
+import shutil
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import mlx.core as mx
+from huggingface_hub.errors import EntryNotFoundError
+from pydantic import BaseModel, ConfigDict, Field
 
 from mlx_qwen4_edge.config import (
     QuantManifest,
@@ -21,10 +26,26 @@ from mlx_qwen4_edge.config import (
     TensorCategory,
     TensorQuantRecord,
 )
-from mlx_qwen4_edge.inspect_model import TensorInfo, plan_model
+from mlx_qwen4_edge.inspect_model import (
+    INDEX_FILE,
+    ShardInfo,
+    TensorInfo,
+    inspect_shard,
+    plan_model,
+)
 from mlx_qwen4_edge.quant.affine import TensorDecision, decide, quantize_affine
 from mlx_qwen4_edge.rotation.hadamard import rotate_down, rotate_gate_up, split_gate_up
-from mlx_qwen4_edge.streaming import GIB, RSSGuard, ShardedSafetensorsWriter, iter_tensors
+from mlx_qwen4_edge.streaming import (
+    GIB,
+    DiskGuard,
+    RSSGuard,
+    ShardedSafetensorsWriter,
+    atomic_copy,
+    atomic_write_text,
+    cleanup_tmp_files,
+    iter_tensors,
+    purge_download,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -105,24 +126,7 @@ def convert_model(
 
     with ShardedSafetensorsWriter(out_dir, max_shard_bytes=max_shard_bytes) as writer:
         for shard in plan.shards:
-            logger.info("shard %s (%d tensors)", shard.path.name, len(shard.tensors))
-            for info, arr in iter_tensors(shard, rss_guard):
-                decision = decide(info, policy)
-                record = TensorQuantRecord(
-                    source_name=info.name,
-                    source_shard=shard.path.name,
-                    category=info.category,
-                    action=decision.action,
-                    source_shape=list(info.shape),
-                    source_dtype=info.dtype,
-                    bits=decision.bits,
-                    group_size=decision.group_size,
-                    note=decision.note,
-                )
-                _convert_tensor(info, arr, record, decision, policy, rotation, writer)
-                del arr
-                rss_guard.check(f"converted {info.name}")
-                records.append(record)
+            records.extend(_convert_shard(shard, policy, rotation, rss_guard, writer))
 
     manifest = QuantManifest(
         model_id=model_id or model_dir.name,
@@ -131,8 +135,245 @@ def convert_model(
         records=records,
         peak_rss_bytes=rss_guard.peak_bytes,
     )
-    (out_dir / MANIFEST_FILE).write_text(manifest.model_dump_json(indent=2))
+    atomic_write_text(out_dir / MANIFEST_FILE, manifest.model_dump_json(indent=2))
     logger.info("done: %d records, peak RSS %.2f GiB", len(records), rss_guard.peak_bytes / GIB)
+    return manifest
+
+
+def _convert_shard(
+    shard: ShardInfo,
+    policy: QuantPolicy,
+    rotation: RotationConfig,
+    rss_guard: RSSGuard,
+    writer: ShardedSafetensorsWriter,
+) -> list[TensorQuantRecord]:
+    """Stream one input shard tensor-by-tensor through ``decide`` + ``_convert_tensor``."""
+    logger.info("shard %s (%d tensors)", shard.path.name, len(shard.tensors))
+    records: list[TensorQuantRecord] = []
+    for info, arr in iter_tensors(shard, rss_guard):
+        decision = decide(info, policy)
+        record = TensorQuantRecord(
+            source_name=info.name,
+            source_shard=shard.path.name,
+            category=info.category,
+            action=decision.action,
+            source_shape=list(info.shape),
+            source_dtype=info.dtype,
+            bits=decision.bits,
+            group_size=decision.group_size,
+            note=decision.note,
+        )
+        _convert_tensor(info, arr, record, decision, policy, rotation, writer)
+        del arr
+        rss_guard.check(f"converted {info.name}")
+        records.append(record)
+    return records
+
+
+# ----------------------------------------------------------------------------- HF streaming
+SOURCE_INDEX_FILE = "source.safetensors.index.json"  # copy of the upstream index
+PROGRESS_FILE = "hf_progress.json"  # resume checkpoint (one entry per completed input shard)
+STAGE_DIR = ".hf_stage"  # per-shard download cache; wiped after every shard
+META_FILES = (
+    "config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "vocab.json",
+    "merges.txt",
+    "chat_template.jinja",
+    "preprocessor_config.json",
+)
+
+Downloader = Callable[[str, str, str | None, Path], Path]
+"""``(repo_id, filename, revision, cache_dir) -> local path`` (may be a symlink into blobs/)."""
+
+
+def hf_download(repo_id: str, filename: str, revision: str | None, cache_dir: Path) -> Path:
+    """Default downloader: ``hf_hub_download`` into a private cache (token from ``HF_TOKEN``)."""
+    from huggingface_hub import hf_hub_download
+
+    path = hf_hub_download(repo_id, filename, revision=revision, cache_dir=cache_dir)
+    if not isinstance(path, str):
+        raise TypeError(f"unexpected hf_hub_download result for {filename}: {type(path)}")
+    return Path(path)
+
+
+class ShardProgress(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    outputs: list[str]  # output shard files written for this input shard
+    records: list[TensorQuantRecord]
+
+
+class HFProgress(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo_id: str
+    revision: str | None
+    fingerprint: str  # policy + rotation + max_shard_bytes; resume refuses on mismatch
+    completed: dict[str, ShardProgress] = Field(default_factory=dict)
+    peak_rss_bytes: int = 0
+
+
+def _fingerprint(policy: QuantPolicy, rotation: RotationConfig, max_shard_bytes: int) -> str:
+    blob = f"{policy.model_dump_json()}|{rotation.model_dump_json()}|{max_shard_bytes}"
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def _output_prefix(source_shard: str) -> str:
+    return f"q-{Path(source_shard).stem}"
+
+
+def _shard_outputs_valid(out_dir: Path, entry: ShardProgress) -> bool:
+    """Every recorded output file exists and its header holds exactly the recorded keys."""
+    want: dict[str, set[str]] = {f: set() for f in entry.outputs}
+    for r in entry.records:
+        for key, fname in r.outputs.items():
+            want.setdefault(fname, set()).add(key)
+    for fname, keys in want.items():
+        try:
+            have = {t.name for t in inspect_shard(out_dir / fname).tensors}
+        except (OSError, ValueError):
+            return False
+        if have != keys:
+            return False
+    return True
+
+
+def _write_state(
+    out_dir: Path,
+    progress: HFProgress,
+    policy: QuantPolicy,
+    rotation: RotationConfig,
+    model_id: str,
+) -> QuantManifest:
+    """Atomically refresh checkpoint, output index and manifest at an input-shard boundary."""
+    records = [r for e in progress.completed.values() for r in e.records]
+    weight_map = {k: f for r in records for k, f in r.outputs.items()}
+    total = sum(
+        t.nbytes
+        for f in sorted(set(weight_map.values()))
+        for t in inspect_shard(out_dir / f).tensors
+    )
+    manifest = QuantManifest(
+        model_id=model_id,
+        policy=policy,
+        rotation=rotation,
+        records=records,
+        peak_rss_bytes=progress.peak_rss_bytes,
+    )
+    index = {"metadata": {"total_size": total}, "weight_map": weight_map}
+    atomic_write_text(out_dir / PROGRESS_FILE, progress.model_dump_json(indent=2))
+    atomic_write_text(out_dir / INDEX_FILE, json.dumps(index, indent=2, sort_keys=True))
+    atomic_write_text(out_dir / MANIFEST_FILE, manifest.model_dump_json(indent=2))
+    return manifest
+
+
+def _fetch_meta(
+    repo_id: str, revision: str | None, out_dir: Path, stage: Path, download: Downloader
+) -> list[str]:
+    """Download the upstream index (required) + light metadata files and copy them to out_dir."""
+    copied: list[str] = []
+    for name in (INDEX_FILE, *META_FILES):
+        try:
+            path = download(repo_id, name, revision, stage)
+        except (EntryNotFoundError, FileNotFoundError):
+            if name == INDEX_FILE:
+                raise
+            continue
+        try:
+            atomic_copy(path, out_dir / (SOURCE_INDEX_FILE if name == INDEX_FILE else name))
+            copied.append(name)
+        finally:
+            purge_download(path)
+    shutil.rmtree(stage, ignore_errors=True)
+    return copied
+
+
+def convert_hf_model(
+    repo_id: str,
+    out_dir: Path,
+    *,
+    revision: str | None = None,
+    policy: QuantPolicy | None = None,
+    rotation: RotationConfig | None = None,
+    guard: RSSGuard | None = None,
+    disk_guard: DiskGuard | None = None,
+    model_id: str | None = None,
+    max_shard_bytes: int = 2 * GIB,
+    resume: bool = True,
+    download: Downloader = hf_download,
+) -> QuantManifest:
+    """HF streaming conversion: fetch ONE input shard, convert it, purge it, checkpoint, repeat.
+
+    At most one original shard is on disk at any time (Plan 001 §4-1 disk budget). Output
+    shards are named ``q-<input stem>-NNNNN.safetensors`` so a re-run of an input shard
+    overwrites exactly its own files; ``resume`` skips shards whose checkpoint entry still
+    matches valid outputs on disk.
+    """
+    policy = policy or QuantPolicy()
+    rotation = rotation or RotationConfig()
+    rss_guard = guard if guard is not None else RSSGuard()
+    disk = disk_guard if disk_guard is not None else DiskGuard()
+    model_id = model_id or repo_id
+    stage = out_dir / STAGE_DIR
+
+    disk.check(out_dir, "before conversion")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for p in cleanup_tmp_files(out_dir):
+        logger.warning("removed stale temporary file %s", p.name)
+    shutil.rmtree(stage, ignore_errors=True)  # a crashed run may have left a whole shard here
+
+    fingerprint = _fingerprint(policy, rotation, max_shard_bytes)
+    progress = HFProgress(repo_id=repo_id, revision=revision, fingerprint=fingerprint)
+    ckpt = out_dir / PROGRESS_FILE
+    if resume and ckpt.exists():
+        prev = HFProgress.model_validate_json(ckpt.read_text())
+        if (prev.repo_id, prev.revision, prev.fingerprint) != (repo_id, revision, fingerprint):
+            raise ValueError(f"{ckpt} was written for a different repo/revision/policy")
+        progress = prev
+
+    if not (resume and (out_dir / SOURCE_INDEX_FILE).exists()):
+        _fetch_meta(repo_id, revision, out_dir, stage, download)
+    source_index = json.loads((out_dir / SOURCE_INDEX_FILE).read_text())
+    source_shards = sorted(set(source_index["weight_map"].values()))
+
+    for name in list(progress.completed):
+        if name not in source_shards or not _shard_outputs_valid(out_dir, progress.completed[name]):
+            logger.warning("checkpoint entry %s is stale; reconverting", name)
+            del progress.completed[name]
+
+    manifest = _write_state(out_dir, progress, policy, rotation, model_id)
+    for name in source_shards:
+        if name in progress.completed:
+            logger.info("resume: skipping completed shard %s", name)
+            continue
+        disk.check(out_dir, f"before downloading {name}")
+        prefix = _output_prefix(name)
+        for stale in out_dir.glob(f"{prefix}-*.safetensors"):
+            stale.unlink()  # partial outputs of an interrupted attempt at this shard
+        path: Path | None = None
+        try:
+            path = download(repo_id, name, revision, stage)
+            writer = ShardedSafetensorsWriter(out_dir, max_shard_bytes, prefix=prefix)
+            records = _convert_shard(inspect_shard(path), policy, rotation, rss_guard, writer)
+            writer.flush()
+            outputs = sorted(set(writer.weight_map.values()))
+        finally:
+            if path is not None:
+                purge_download(path)
+            shutil.rmtree(stage, ignore_errors=True)
+        progress.completed[name] = ShardProgress(outputs=outputs, records=records)
+        progress.peak_rss_bytes = max(progress.peak_rss_bytes, rss_guard.peak_bytes)
+        manifest = _write_state(out_dir, progress, policy, rotation, model_id)
+
+    logger.info(
+        "hf done: %d records, peak RSS %.2f GiB",
+        len(manifest.records),
+        (manifest.peak_rss_bytes or 0) / GIB,
+    )
     return manifest
 
 
