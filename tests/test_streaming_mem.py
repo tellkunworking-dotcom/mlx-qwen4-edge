@@ -121,7 +121,10 @@ def test_read_rss_proc_and_psutil_fallback(tmp_path: Path) -> None:
     rss = read_rss_bytes()
     assert 10 * MIB < rss < 14 * GIB
     hwm = read_hwm_bytes()
-    assert hwm is not None and hwm >= rss  # Linux /proc available on CT 109 / CI
+    if streaming.PROC_STATUS.exists():  # Linux (CT 109 / CI): kernel VmHWM available
+        assert hwm is not None and hwm >= rss
+    else:  # macOS (Mac M5 Pro): no /proc -> no HWM, callers fall back to sampled RSS
+        assert hwm is None
     assert read_hwm_bytes(tmp_path / "does-not-exist") is None
     fallback = read_rss_bytes(tmp_path / "does-not-exist")
     assert abs(fallback - psutil.Process().memory_info().rss) < 256 * MIB

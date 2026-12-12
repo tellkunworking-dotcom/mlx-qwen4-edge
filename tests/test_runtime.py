@@ -56,6 +56,43 @@ def test_sdpa_matches_naive_attention() -> None:
     assert np.abs(np.array(out) - np.array(ref)).max() < 1e-5
 
 
+def test_router_runs_in_fp32_for_bf16_inputs() -> None:
+    """BF16 x + BF16 router weight must route exactly like an FP32/FP64 reference.
+
+    Regression for Gate 2.5 MINOR 2: a BF16 ``x @ W_r^T`` rounds logits to ~3 significant
+    digits before softmax, perturbing Top-K weights by ~1e-2 and flipping near-tied experts.
+    """
+    n_exp, d, k = 16, 64, 4
+    kx, kw = mx.random.split(mx.random.key(7), 2)
+    x = (mx.random.normal((3, 7, d), key=kx) * 4.0).astype(mx.bfloat16)
+    router = (mx.random.normal((n_exp, d), key=kw) / 4.0).astype(mx.bfloat16)
+    qt = quantize_affine(mx.zeros((n_exp, 32, d)), bits=3, group_size=32)
+    lin = RotatedSwitchLinear(qt.weight, qt.scales, qt.biases, bits=3, group_size=32)
+    block = RotatedMoEBlock(router, lin, lin, lin, top_k=k)
+
+    inds, scores = block.route(x)
+    assert scores.dtype == mx.float32
+
+    # Reference on the exact BF16 values, upcast to float64 (what FP32 routing approximates).
+    xn = np.array(x.astype(mx.float32), dtype=np.float64)
+    wn = np.array(router.astype(mx.float32), dtype=np.float64)
+    logits = xn @ wn.T
+    probs = np.exp(logits - logits.max(-1, keepdims=True))
+    probs /= probs.sum(-1, keepdims=True)
+    ref_inds = np.argsort(-probs, axis=-1)[..., :k]
+    ref_scores = np.take_along_axis(probs, ref_inds, axis=-1)
+    ref_scores /= ref_scores.sum(-1, keepdims=True)
+
+    got_inds = np.array(inds)
+    order = np.argsort(got_inds, axis=-1)
+    np.testing.assert_array_equal(
+        np.take_along_axis(got_inds, order, -1), np.sort(ref_inds, axis=-1)
+    )
+    got = np.take_along_axis(np.array(scores, dtype=np.float64), order, -1)
+    want = np.take_along_axis(ref_scores, np.argsort(ref_inds, axis=-1), -1)
+    assert np.abs(got - want).max() < 1e-5
+
+
 def test_block_rejects_per_projection_input_rotation() -> None:
     qt = quantize_affine(mx.zeros((4, 32, 64)), bits=3, group_size=32)
     lin = RotatedSwitchLinear(qt.weight, qt.scales, qt.biases, bits=3, group_size=32)

@@ -2,8 +2,8 @@
 
 Forward of one MoE block (routed experts only; the shared expert is a separate 8-bit MLP):
 
-1. Router on the UNROTATED input (BF16 router weights are stored verbatim):
-   ``p = softmax(x W_r^T)``, Top-K indices / weights.
+1. Router on the UNROTATED input (BF16 router weights are stored verbatim), computed in
+   FP32 as in mlx-lm: ``p = softmax(fp32(x) W_r^T)``, Top-K indices / weights.
 2. ``x~ = x R_in`` computed ONCE and shared by every selected expert.
 3. ``h_e = SiLU(x~ W'_gate,e^T) * (x~ W'_up,e^T)``           (``mx.gather_qmm``)
 4. ``y_e = (h_e R_mid) W'_down,e^T``                          (``mx.gather_qmm``)
@@ -118,9 +118,14 @@ class RotatedMoEBlock(nn.Module):
         self.norm_topk_prob = norm_topk_prob
 
     def route(self, x: mx.array) -> tuple[mx.array, mx.array]:
-        """Top-K expert indices and weights from the unrotated input."""
-        logits = x @ self.router_weight.T
-        probs = mx.softmax(logits.astype(mx.float32), axis=-1)
+        """Top-K expert indices and weights from the unrotated input.
+
+        Mirrors mlx-lm ``SparseMoeBlock``: the router matmul itself runs in FP32
+        (``x.astype(float32) @ W_r^T``; BF16 ``W_r`` is promoted), so BF16 activations do
+        not round the logits before softmax / Top-K / renormalisation.
+        """
+        logits = x.astype(mx.float32) @ self.router_weight.T
+        probs = mx.softmax(logits, axis=-1)
         k = self.top_k
         inds = mx.stop_gradient(mx.argpartition(-probs, kth=k - 1, axis=-1)[..., :k])
         scores = mx.take_along_axis(probs, inds, axis=-1)
