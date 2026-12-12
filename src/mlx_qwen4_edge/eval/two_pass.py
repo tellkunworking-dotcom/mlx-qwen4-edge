@@ -36,11 +36,11 @@ logger = logging.getLogger(__name__)
 REF_FILE = "b0_ref.safetensors"
 BENCH_FILE = "b0_bench.json"
 _LAYER_PATHS = (
-    "layers",
-    "model.layers",
+    "model.language_model.layers",
     "language_model.model.layers",
     "language_model.layers",
-    "model.language_model.layers",
+    "model.layers",
+    "layers",
 )
 
 ModelLoader = Callable[..., tuple[Any, dict[str, Any]]]

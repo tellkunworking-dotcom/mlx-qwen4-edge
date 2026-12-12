@@ -105,9 +105,7 @@ def test_moe_expert_split_and_rotation_equivalence() -> None:
     """Per-expert y_e = SiLU(x Wg^T) * (x Wu^T) @ Wd^T is unchanged by R_in / R_mid."""
     e, d_in, d_mid, t = 4, 64, 32, 5
     k = mx.random.split(mx.random.key(0), 3)
-    gate_up = (mx.random.normal((e, 2 * d_mid, d_in), key=k[0]) / np.sqrt(d_in)).astype(
-        mx.bfloat16
-    )
+    gate_up = (mx.random.normal((e, 2 * d_mid, d_in), key=k[0]) / np.sqrt(d_in)).astype(mx.bfloat16)
     down = (mx.random.normal((e, d_in, d_mid), key=k[1]) / np.sqrt(d_mid)).astype(mx.bfloat16)
     x = mx.random.normal((t, d_in), key=k[2])
 

@@ -144,9 +144,7 @@ def compare_tensors_against_ref(
     if both sides have it) and ``hidden.L<layer>`` (all passages concatenated in corpus order).
     ``*_ppl`` map ``overall`` / ``ja`` / ``en`` / ``code`` to perplexities.
     """
-    acc: dict[str, tuple[float, int, int, int]] = {
-        d: (0.0, 0, 0, 0) for d in (*DOMAINS, "overall")
-    }
+    acc: dict[str, tuple[float, int, int, int]] = {d: (0.0, 0, 0, 0) for d in (*DOMAINS, "overall")}
     passages: dict[str, Any] = {}
     for pid, domain, _ in EVAL_PASSAGES:
         tk = f"tokens.{pid}"

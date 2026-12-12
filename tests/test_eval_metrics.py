@@ -354,6 +354,10 @@ class _HCToyLM(nn.Module):
         self.embed = nn.Embedding(97, 16)
         self.model = _HCInner()
 
+    @property
+    def layers(self) -> list[_Layer]:  # mirrors qwen4_exp.Model's top-level alias
+        return self.model.layers
+
     def __call__(self, toks: mx.array) -> mx.array:
         h = mx.concatenate([self.embed(toks)] * 4, axis=-1)
         for layer in self.model.layers:
