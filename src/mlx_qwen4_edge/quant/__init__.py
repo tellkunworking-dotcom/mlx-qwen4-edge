@@ -19,6 +19,7 @@ from mlx_qwen4_edge.quant.gptq import (
     unpack_affine_uint32,
     upper_cholesky_inverse,
 )
+from mlx_qwen4_edge.quant.gptq_pipeline import REPORT_FILE
 from mlx_qwen4_edge.quant.pipeline import (
     MANIFEST_FILE,
     convert_hf_model,
@@ -32,6 +33,7 @@ __all__ = [
     "GPTQStats",
     "HessianContext",
     "MANIFEST_FILE",
+    "REPORT_FILE",
     "QuantizedTensor",
     "TensorDecision",
     "gptq_quantize",
