@@ -25,8 +25,10 @@ def gpu_is_default() -> bool:
     return mx.default_device() == mx.gpu
 
 
-def assert_cpu_strict_and_gpu_nax(max_err: Callable[[], float], what: str) -> None:
-    """Run ``max_err`` on the CPU stream (``< 1e-4``) and, if GPU is default, on GPU (``< 5e-3``).
+def assert_cpu_strict_and_gpu_nax(
+    max_err: Callable[[], float], what: str, *, gpu_atol: float = FP32_ATOL_GPU_NAX
+) -> None:
+    """Run ``max_err`` on CPU (``< 1e-4``) and, if GPU is default, on GPU (``< gpu_atol``).
 
     ``max_err`` must build AND evaluate its graph inside the call so the active stream applies.
     """
@@ -35,9 +37,7 @@ def assert_cpu_strict_and_gpu_nax(max_err: Callable[[], float], what: str) -> No
     assert cpu_err < FP32_ATOL_CPU, f"{what}: CPU FP32 error {cpu_err:.3e} >= {FP32_ATOL_CPU}"
     if gpu_is_default():
         gpu_err = max_err()
-        assert gpu_err < FP32_ATOL_GPU_NAX, (
-            f"{what}: GPU error {gpu_err:.3e} >= {FP32_ATOL_GPU_NAX} (NAX TF32 bound)"
-        )
+        assert gpu_err < gpu_atol, f"{what}: GPU error {gpu_err:.3e} >= {gpu_atol} (NAX TF32 bound)"
 
 
 @dataclass(frozen=True)

@@ -28,7 +28,12 @@ from mlx_qwen4_edge.eval import (
     run_pass2_compare,
 )
 from mlx_qwen4_edge.eval.metrics import nll_sum
-from mlx_qwen4_edge.eval.two_pass import BENCH_FILE, REF_FILE, find_decoder_layers
+from mlx_qwen4_edge.eval.two_pass import (
+    BENCH_FILE,
+    REF_FILE,
+    find_decoder_layers,
+    verify_reference,
+)
 
 PROPERTY = settings(max_examples=15, deadline=None)
 
@@ -265,7 +270,7 @@ class _ToyLM(nn.Module):
         return self.embed.as_linear(h)
 
 
-def _loader(model: _ToyLM, mem: float = 3.0):
+def _loader(model: nn.Module, mem: float = 3.0):
     def load(_path: Path, *, rotated: bool = False) -> tuple[Any, dict[str, Any]]:
         return model, {"active_mem_gib": mem, "rotated": rotated, "load_sec": 0.0}
 
@@ -287,6 +292,13 @@ def test_two_pass_end_to_end_and_integrity_checks(tmp_path: Path) -> None:
     assert isinstance(saved, dict)
     assert saved["logits.ja_news"].dtype == mx.float16
     assert saved["hidden.L39"].shape == (bench["total_tokens"], 16)
+    # Only the n - 1 next-token prediction positions scored by nll_sum are stored.
+    tok = _Tok()
+    assert bench["total_tokens"] == sum(len(tok.encode(t)) - 1 for _, _, t in EVAL_PASSAGES)
+    for pid, _, text in EVAL_PASSAGES:
+        n = len(tok.encode(text))
+        assert saved[f"logits.{pid}"].shape[0] == n - 1 and bench["tokens"][pid] == n - 1
+        assert saved[f"tokens.{pid}"].shape == (n,)  # full ids kept for tokenizer parity
 
     # B0 vs itself: zero divergence, all representation metrics 1.
     same = run_pass2_compare(
@@ -319,6 +331,83 @@ def test_two_pass_end_to_end_and_integrity_checks(tmp_path: Path) -> None:
     (ref_dir / BENCH_FILE).write_text(json.dumps(meta | {"corpus_sha256": "f" * 64}))
     with pytest.raises(ValueError, match="corpus SHA-256"):
         run_pass2_compare("x", tmp_path, ref_dir, out, model_loader=boom)
+
+
+class _Mixer(nn.Module):
+    """Stateless stand-in for Qwen4 ``hyper_connection_mixer``: 4 streams x 16 -> 16."""
+
+    def __call__(self, h: mx.array) -> mx.array:
+        return h.reshape(*h.shape[:-1], 4, 16).mean(axis=-2)
+
+
+class _HCInner(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.layers = [_Layer(64, 0.3) for _ in range(40)]
+        self.hyper_connection_mixer = _Mixer()
+
+
+class _HCToyLM(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        mx.random.seed(0)
+        self.embed = nn.Embedding(97, 16)
+        self.model = _HCInner()
+
+    def __call__(self, toks: mx.array) -> mx.array:
+        h = mx.concatenate([self.embed(toks)] * 4, axis=-1)
+        for layer in self.model.layers:
+            h = layer(h)
+        return self.embed.as_linear(self.model.hyper_connection_mixer(h))
+
+
+def test_final_hook_layer_is_captured_after_hyper_connection_mixer(tmp_path: Path) -> None:
+    ref_dir = tmp_path / "ref"
+    bench = run_pass1_reference(
+        tmp_path / "b0", ref_dir, model_loader=_loader(_HCToyLM()),
+        tokenizer_loader=lambda _p: _Tok(),
+    )  # fmt: skip
+    saved = mx.load(str(ref_dir / REF_FILE))
+    assert isinstance(saved, dict)
+    assert saved["hidden.L39"].shape == (bench["total_tokens"], 16)  # post-mixer
+    for layer in (10, 20, 30):
+        assert saved[f"hidden.L{layer}"].shape == (bench["total_tokens"], 64)  # 4 HC streams
+
+
+def test_legacy_ppl_eval_bench_is_accepted(tmp_path: Path) -> None:
+    ref_dir, out = tmp_path / "ref", tmp_path / "e1.json"
+    b0 = _ToyLM(0)
+    run_pass1_reference(
+        tmp_path / "b0", ref_dir, model_loader=_loader(b0), tokenizer_loader=lambda _p: _Tok()
+    )
+    # Rewrite to the Experiment 003 layout: no tokens.<pid>, no ref_sha256, ppl under ppl_eval.
+    saved = mx.load(str(ref_dir / REF_FILE))
+    assert isinstance(saved, dict)
+    mx.save_safetensors(
+        str(ref_dir / REF_FILE), {k: v for k, v in saved.items() if not k.startswith("tokens.")}
+    )
+    ppl = json.loads((ref_dir / BENCH_FILE).read_text())["ppl"]
+    legacy = {
+        "ppl_eval": {
+            "overall_ppl": ppl["overall"],
+            "by_lang": {d: {"ppl": ppl[d]} for d in ("ja", "en", "code")},
+        }
+    }
+    (ref_dir / BENCH_FILE).write_text(json.dumps(legacy))
+
+    bench = verify_reference(ref_dir)
+    assert bench["ppl"] == pytest.approx(ppl)
+    assert not bench["verification"]["ref_sha256_checked"]
+    report = run_pass2_compare(
+        "B0-self", tmp_path / "b0", ref_dir, out,
+        model_loader=_loader(b0), tokenizer_loader=lambda _p: _Tok(),
+    )  # fmt: skip
+    assert report["overall"]["b0_ppl"] == pytest.approx(ppl["overall"])
+    assert report["domains"]["code"]["delta_ppl_pct"] == pytest.approx(0.0, abs=1e-6)
+
+    (ref_dir / BENCH_FILE).write_text(json.dumps({"ppl_eval": {"overall_ppl": 1.0}}))
+    with pytest.raises(KeyError, match="ppl_eval"):
+        verify_reference(ref_dir)
 
 
 # --- CLI ------------------------------------------------------------------------------

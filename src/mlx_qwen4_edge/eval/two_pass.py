@@ -74,23 +74,38 @@ class _CaptureLayer(nn.Module):
         return out
 
 
-def find_decoder_layers(model: Any) -> list[Any]:
+def _find_layers_and_mixer(model: Any) -> tuple[list[Any], Any | None]:
+    """Decoder layer list plus its container's ``hyper_connection_mixer`` (Qwen4), if any."""
     for path in _LAYER_PATHS:
-        obj = model
-        for part in path.split("."):
-            obj = getattr(obj, part, None)
-            if obj is None:
+        *parents, leaf = path.split(".")
+        container = model
+        for part in parents:
+            container = getattr(container, part, None)
+            if container is None:
                 break
+        if container is None:
+            continue
+        obj = getattr(container, leaf, None)
         if isinstance(obj, list) and obj:
-            return obj
+            return obj, getattr(container, "hyper_connection_mixer", None)
     raise AttributeError(f"no decoder layer list found at any of {_LAYER_PATHS}")
+
+
+def find_decoder_layers(model: Any) -> list[Any]:
+    return _find_layers_and_mixer(model)[0]
 
 
 def collect_eval_tensors(
     model: Any, tokenizer: Any, hook_layers: Sequence[int] = DEFAULT_HOOK_LAYERS
 ) -> tuple[dict[str, mx.array], dict[str, float], dict[str, int]]:
-    """Run the corpus once: tensors for comparison, per-domain PPL and per-passage token counts."""
-    layers = find_decoder_layers(model)
+    """Run the corpus once: tensors for comparison, per-domain PPL and per-passage token counts.
+
+    Logits / hidden states keep only the ``n - 1`` next-token prediction positions scored by
+    ``nll_sum``; ``tokens.<pid>`` keeps all ``n`` ids for tokenizer parity. The last decoder
+    layer is captured after ``hyper_connection_mixer`` (Qwen4: 4 HC streams -> hidden size).
+    """
+    layers, mixer = _find_layers_and_mixer(model)
+    last = len(layers) - 1
     if max(hook_layers) >= len(layers):
         raise ValueError(f"hook layers {tuple(hook_layers)} exceed {len(layers)} decoder layers")
     sink: dict[int, mx.array] = {}
@@ -116,12 +131,13 @@ def collect_eval_tensors(
             for key in (domain, "overall"):
                 nll[key] += s
                 count[key] += c
-            tensors[f"logits.{pid}"] = logits.astype(mx.float16)
+            tensors[f"logits.{pid}"] = logits[:-1].astype(mx.float16)
             tensors[f"tokens.{pid}"] = toks
             for i in hook_layers:
-                hidden[i].append(sink[i].astype(mx.float32).reshape(n, -1))
+                h_i = mixer(sink[i]) if i == last and mixer is not None else sink[i]
+                hidden[i].append(h_i.astype(mx.float32).reshape(n, -1)[:-1])
             mx.eval(tensors[f"logits.{pid}"], *(hidden[i][-1] for i in hook_layers))
-            token_counts[pid] = n
+            token_counts[pid] = c
     finally:
         for i, layer in originals.items():
             layers[i] = layer
@@ -155,6 +171,23 @@ def _atomic_write_json(path: Path, obj: Mapping[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _extract_ppl(bench: Mapping[str, Any]) -> dict[str, float]:
+    """Overall / ja / en / code PPL from ``ppl`` or legacy (Experiment 003) ``ppl_eval``."""
+    keys = ("overall", *DOMAINS)
+    ppl = bench.get("ppl")
+    if isinstance(ppl, Mapping) and all(k in ppl for k in keys):
+        return {k: float(ppl[k]) for k in keys}
+    legacy = bench.get("ppl_eval")
+    if isinstance(legacy, Mapping):
+        try:
+            by_lang = legacy["by_lang"]
+            out = {"overall": float(legacy["overall_ppl"])}
+            return out | {d: float(by_lang[d]["ppl"]) for d in DOMAINS}
+        except (KeyError, TypeError) as exc:
+            raise KeyError(f"{BENCH_FILE} 'ppl_eval' block is incomplete: {exc!r}") from exc
+    raise KeyError(f"{BENCH_FILE} has no 'ppl' or 'ppl_eval' block (overall/ja/en/code)")
+
+
 def verify_reference(ref_dir: Path) -> dict[str, Any]:
     """Check the saved reference against the current corpus and its recorded file hash.
 
@@ -171,8 +204,7 @@ def verify_reference(ref_dir: Path) -> dict[str, Any]:
         raise ValueError(f"{REF_FILE} SHA-256 mismatch: recorded {recorded_ref} != {ref_hash}")
     if recorded_corpus is None or recorded_ref is None:
         logger.warning("legacy %s: corpus/ref SHA-256 not recorded, skipped", BENCH_FILE)
-    if "ppl" not in bench:
-        raise KeyError(f"{BENCH_FILE} has no 'ppl' block (overall/ja/en/code)")
+    bench["ppl"] = _extract_ppl(bench)
     bench["verification"] = {
         "corpus_sha256": current,
         "corpus_sha256_checked": recorded_corpus is not None,
