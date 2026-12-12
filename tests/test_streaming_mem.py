@@ -19,6 +19,7 @@ from mlx_qwen4_edge.streaming import (
     RSSGuard,
     ShardedSafetensorsWriter,
     iter_tensors,
+    read_hwm_bytes,
     read_rss_bytes,
 )
 
@@ -61,7 +62,7 @@ def test_streaming_releases_tensors_between_steps(tmp_path: Path) -> None:
         {f"t{i}": mx.full((numel,), float(i), dtype=mx.bfloat16) for i in range(n_tensors)},
     )
     streaming.release_memory()
-    guard = RSSGuard()
+    guard = RSSGuard(hwm_reader=lambda: None)  # sampled RSS: process HWM includes earlier tests
     base = read_rss_bytes()
     checksum = 0.0
     for _, arr in iter_tensors(inspect_shard(path), guard):
@@ -82,7 +83,7 @@ def test_guard_warns_and_collects(
     calls: list[int] = []
     monkeypatch.setattr(streaming, "release_memory", lambda: calls.append(1))
     values = _seq_reader([5 * GIB, 12 * GIB + 1, 11 * GIB])
-    guard = RSSGuard(rss_reader=lambda: next(values))
+    guard = RSSGuard(rss_reader=lambda: next(values), hwm_reader=lambda: None)
     assert guard.check("ok") == 5 * GIB
     with caplog.at_level(logging.WARNING, logger="mlx_qwen4_edge.streaming"):
         assert guard.check("hot") == 11 * GIB  # re-sampled after GC
@@ -92,10 +93,17 @@ def test_guard_warns_and_collects(
 
 
 def test_guard_raises_at_hard_limit() -> None:
-    guard = RSSGuard(rss_reader=lambda: int(13.5 * GIB))
+    guard = RSSGuard(rss_reader=lambda: int(13.5 * GIB), hwm_reader=lambda: None)
     with pytest.raises(MemoryGuardError, match="Gate 2"):
         guard.check("too big")
     assert guard.peak_bytes == int(13.5 * GIB)
+
+
+def test_peak_includes_hwm_but_limit_uses_current_rss() -> None:
+    """Transient peaks between samples are reported via VmHWM without latching the guard."""
+    guard = RSSGuard(rss_reader=lambda: 2 * GIB, hwm_reader=lambda: int(13.9 * GIB))
+    assert guard.check("after spike") == 2 * GIB  # no MemoryGuardError
+    assert guard.peak_bytes == int(13.9 * GIB) and guard.warn_count == 0
 
 
 def test_guard_thresholds_are_injectable_and_validated(tmp_path: Path) -> None:
@@ -112,6 +120,9 @@ def test_guard_thresholds_are_injectable_and_validated(tmp_path: Path) -> None:
 def test_read_rss_proc_and_psutil_fallback(tmp_path: Path) -> None:
     rss = read_rss_bytes()
     assert 10 * MIB < rss < 14 * GIB
+    hwm = read_hwm_bytes()
+    assert hwm is not None and hwm >= rss  # Linux /proc available on CT 109 / CI
+    assert read_hwm_bytes(tmp_path / "does-not-exist") is None
     fallback = read_rss_bytes(tmp_path / "does-not-exist")
     assert abs(fallback - psutil.Process().memory_info().rss) < 256 * MIB
 

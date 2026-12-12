@@ -51,6 +51,17 @@ def read_rss_bytes(proc_status: Path = PROC_STATUS) -> int:
     return int(psutil.Process().memory_info().rss)
 
 
+def read_hwm_bytes(proc_status: Path = PROC_STATUS) -> int | None:
+    """Kernel RSS high-water mark (VmHWM); ``None`` where ``/proc`` is unavailable (macOS)."""
+    try:
+        for line in proc_status.read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def release_memory() -> None:
     """Drop unreachable Python objects and return MLX's cached buffers to the OS."""
     gc.collect()
@@ -59,9 +70,18 @@ def release_memory() -> None:
 
 @dataclass
 class RSSGuard:
+    """Threshold checks use the CURRENT RSS; ``peak_bytes`` also folds in the kernel VmHWM.
+
+    Sampling only happens between tensors, so transient peaks inside one conversion step
+    (BF16 source + FP32 rotated half + packed output) are invisible to samples alone; the
+    monotonic VmHWM captures them for reporting. It is not used for the limit check, since
+    a high-water mark never decreases and would latch the guard after a single spike.
+    """
+
     warn_bytes: int = DEFAULT_WARN_BYTES
     limit_bytes: int = DEFAULT_LIMIT_BYTES
     rss_reader: Callable[[], int] = read_rss_bytes
+    hwm_reader: Callable[[], int | None] = read_hwm_bytes
     peak_bytes: int = field(default=0, init=False)
     warn_count: int = field(default=0, init=False)
 
@@ -71,7 +91,7 @@ class RSSGuard:
 
     def _sample(self) -> int:
         rss = self.rss_reader()
-        self.peak_bytes = max(self.peak_bytes, rss)
+        self.peak_bytes = max(self.peak_bytes, rss, self.hwm_reader() or 0)
         return rss
 
     def check(self, context: str = "") -> int:
