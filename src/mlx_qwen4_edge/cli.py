@@ -1,4 +1,8 @@
-"""``mlx-qwen4-edge`` CLI: ``inspect`` / ``quantize`` / ``quantize-hf`` / ``verify``."""
+"""``mlx-qwen4-edge`` CLI.
+
+``inspect`` / ``quantize`` / ``quantize-hf`` / ``verify`` (CT 109) and
+``eval-ref`` / ``eval-compare`` (ADR-001 two-pass evaluation, Mac).
+"""
 
 from __future__ import annotations
 
@@ -10,6 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from mlx_qwen4_edge.config import QuantManifest, QuantPolicy, RotationConfig
+from mlx_qwen4_edge.eval.two_pass import run_pass1_reference, run_pass2_compare
 from mlx_qwen4_edge.inspect_model import plan_model
 from mlx_qwen4_edge.quant.pipeline import convert_hf_model, convert_model, verify_output
 from mlx_qwen4_edge.streaming import GIB, DiskGuard, RSSGuard
@@ -106,6 +111,44 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0 if not problems else 1
 
 
+def _cmd_eval_ref(args: argparse.Namespace) -> int:
+    bench = run_pass1_reference(
+        args.model_dir,
+        args.ref_dir,
+        rotated=args.rotated,
+        tokenizer_path=args.tokenizer,
+        wired_limit_gib=args.wired_limit_gib,
+    )
+    print(json.dumps({k: bench[k] for k in ("total_tokens", "ppl", "ref_sha256")}, indent=2))
+    return 0
+
+
+def _cmd_eval_compare(args: argparse.Namespace) -> int:
+    report = run_pass2_compare(
+        args.name,
+        args.model_dir,
+        args.ref_dir,
+        args.out_json,
+        rotated=args.rotated,
+        tokenizer_path=args.tokenizer,
+        baseline_name=args.baseline_name,
+        wired_limit_gib=args.wired_limit_gib,
+    )
+    summary = {k: report[k] for k in ("overall", "representation", "rl_gates")}
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def _add_eval_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--rotated", action="store_true", help="WHT-converted checkpoint (RotatedSwitchGLU)"
+    )
+    p.add_argument("--tokenizer", type=Path, help="tokenizer dir (default: model_dir)")
+    p.add_argument(
+        "--wired-limit-gib", type=float, help="mx.set_wired_limit (default: system limit)"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mlx-qwen4-edge")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -140,6 +183,23 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("verify", help="check quantized output against manifest.json")
     p.add_argument("out_dir", type=Path)
     p.set_defaults(func=_cmd_verify)
+
+    p = sub.add_parser("eval-ref", help="ADR-001 Pass 1: dump B0 reference logits/hidden (Mac)")
+    p.add_argument("model_dir", type=Path)
+    p.add_argument("ref_dir", type=Path)
+    _add_eval_options(p)
+    p.set_defaults(func=_cmd_eval_ref)
+
+    p = sub.add_parser(
+        "eval-compare", help="ADR-001 Pass 2: KL / ΔPPL / Cosine / CKA / RL gates vs reference"
+    )
+    p.add_argument("name", help="candidate id, e.g. E1")
+    p.add_argument("model_dir", type=Path)
+    p.add_argument("ref_dir", type=Path)
+    p.add_argument("out_json", type=Path)
+    p.add_argument("--baseline-name", default="B0")
+    _add_eval_options(p)
+    p.set_defaults(func=_cmd_eval_compare)
     return parser
 
 
