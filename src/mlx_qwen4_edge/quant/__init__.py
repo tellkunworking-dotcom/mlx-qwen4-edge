@@ -7,12 +7,18 @@ from mlx_qwen4_edge.quant.affine import (
     dequantize_affine,
     quantize_affine,
 )
-from mlx_qwen4_edge.quant.pipeline import MANIFEST_FILE, convert_model, verify_output
+from mlx_qwen4_edge.quant.pipeline import (
+    MANIFEST_FILE,
+    convert_hf_model,
+    convert_model,
+    verify_output,
+)
 
 __all__ = [
     "MANIFEST_FILE",
     "QuantizedTensor",
     "TensorDecision",
+    "convert_hf_model",
     "convert_model",
     "decide",
     "dequantize_affine",
