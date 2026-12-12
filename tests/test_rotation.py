@@ -5,6 +5,7 @@ from __future__ import annotations
 import mlx.core as mx
 import numpy as np
 import pytest
+from conftest import assert_cpu_strict_and_gpu_nax
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -58,13 +59,33 @@ def test_involution(d: int, seed: int, batch: int) -> None:
 @PROPERTY
 @given(d=DIMS, seed=SEEDS, batch=st.integers(1, 8), d_out=st.sampled_from([16, 64, 256]))
 def test_forward_equivalence_before_quantization(d: int, seed: int, batch: int, d_out: int) -> None:
-    """|| x W^T - (x H)(W H)^T ||_inf < 1e-4  (W ~ N(0, 1/d): realistic init scale)."""
-    kx, kw = mx.random.split(mx.random.key(seed))
-    x = mx.random.normal((batch, d), key=kx)
-    w = mx.random.normal((d_out, d), key=kw) / np.sqrt(d)
-    ref = x @ w.T
-    rot = rotate_activation(x) @ rotate_weight(w).T
-    assert _max_abs(ref - rot) < 1e-4
+    """|| x W^T - (x H)(W H)^T ||_inf < 1e-4 on CPU (< 5e-3 on M5 Pro NAX GPU), W ~ N(0, 1/d)."""
+
+    def max_err() -> float:
+        kx, kw = mx.random.split(mx.random.key(seed))
+        x = mx.random.normal((batch, d), key=kx)
+        w = mx.random.normal((d_out, d), key=kw) / np.sqrt(d)
+        ref = x @ w.T
+        rot = rotate_activation(x) @ rotate_weight(w).T
+        return _max_abs(ref - rot)
+
+    assert_cpu_strict_and_gpu_nax(max_err, f"forward equivalence d={d} d_out={d_out}")
+
+
+def test_two_tier_check_keeps_strict_cpu_bound() -> None:
+    """The NAX-aware helper must still fail a 2e-4 error on CPU (no detection-power loss)."""
+    assert_cpu_strict_and_gpu_nax(lambda: 5e-5, "ok")
+    with pytest.raises(AssertionError, match="CPU FP32"):
+        assert_cpu_strict_and_gpu_nax(lambda: 2e-4, "rotation bug")
+
+    seen: list[str] = []
+
+    def record_stream() -> float:
+        seen.append(str(mx.default_device()))
+        return 0.0
+
+    assert_cpu_strict_and_gpu_nax(record_stream, "stream")
+    assert seen[0].startswith("Device(cpu")  # first pass always on the CPU stream
 
 
 def test_outlier_energy_is_dispersed() -> None:
@@ -97,14 +118,19 @@ def test_moe_expert_split_and_rotation_equivalence() -> None:
     assert list(rotated) == ["gate_proj", "up_proj"]
     down_r = rotate_down(down, hidden_size=d_in, moe_intermediate_size=d_mid)
 
-    x_rot = rotate_activation(x)  # once, shared by every expert
-    for i in range(e):
+    mx.eval(gate, up, down, down_r, *rotated.values())
+
+    def max_err(i: int) -> float:
+        x_rot = rotate_activation(x)  # once, shared by every expert
         g, u, dn = (a[i].astype(mx.float32) for a in (gate, up, down))
         ref = (mx.sigmoid(x @ g.T) * (x @ g.T) * (x @ u.T)) @ dn.T
         hg = x_rot @ rotated["gate_proj"][i].T
         h = mx.sigmoid(hg) * hg * (x_rot @ rotated["up_proj"][i].T)
         out = rotate_activation(h) @ down_r[i].T
-        assert _max_abs(ref - out) < 1e-4
+        return _max_abs(ref - out)
+
+    for i in range(e):
+        assert_cpu_strict_and_gpu_nax(lambda i=i: max_err(i), f"expert {i} R_in/R_mid")
 
 
 def test_shape_and_dimension_validation() -> None:

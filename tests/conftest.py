@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,6 +12,32 @@ import numpy as np
 import pytest
 
 LM = "model.language_model"
+
+# Two-tier FP32 tolerances. M5 Pro (applegpu_g17s) Metal 4 Neural Accelerators (NAX) run FP32
+# matmul / gather_qmm at TF32-like precision (max err ~2e-3 measured), while the CPU stream and
+# mx.hadamard_transform stay IEEE FP32. Invariants are therefore ALWAYS checked strictly on
+# mx.cpu; the GPU path (only when it is the default device) gets the NAX-aware bound on top.
+FP32_ATOL_CPU = 1e-4
+FP32_ATOL_GPU_NAX = 5e-3
+
+
+def gpu_is_default() -> bool:
+    return mx.default_device() == mx.gpu
+
+
+def assert_cpu_strict_and_gpu_nax(max_err: Callable[[], float], what: str) -> None:
+    """Run ``max_err`` on the CPU stream (``< 1e-4``) and, if GPU is default, on GPU (``< 5e-3``).
+
+    ``max_err`` must build AND evaluate its graph inside the call so the active stream applies.
+    """
+    with mx.stream(mx.cpu):
+        cpu_err = max_err()
+    assert cpu_err < FP32_ATOL_CPU, f"{what}: CPU FP32 error {cpu_err:.3e} >= {FP32_ATOL_CPU}"
+    if gpu_is_default():
+        gpu_err = max_err()
+        assert gpu_err < FP32_ATOL_GPU_NAX, (
+            f"{what}: GPU error {gpu_err:.3e} >= {FP32_ATOL_GPU_NAX} (NAX TF32 bound)"
+        )
 
 
 @dataclass(frozen=True)

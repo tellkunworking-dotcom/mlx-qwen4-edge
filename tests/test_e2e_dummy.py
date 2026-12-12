@@ -8,7 +8,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 import pytest
-from conftest import LM, DummyQwen4
+from conftest import FP32_ATOL_CPU, FP32_ATOL_GPU_NAX, LM, DummyQwen4, gpu_is_default
 
 from mlx_qwen4_edge.config import QuantPolicy, RotationConfig, ScaleDType, TensorCategory
 from mlx_qwen4_edge.quant import convert_model, verify_output
@@ -115,7 +115,18 @@ def test_dummy_qwen4_end_to_end(
         down_dq = _np(wht(_dequant(weights, f"{stem}.down_proj", 3, 32)))
         ref_dq, ref_inds = _dense_moe(xn, router, gate_dq, up_dq, down_dq, m.top_k)
         if scale_dtype == "float32":
-            assert np.abs(_np(y) - ref_dq).max() < 1e-4
+            # CPU default: strict IEEE FP32. GPU default (M5 Pro NAX runs gather_qmm at ~TF32):
+            # bounded at 5e-3 AND the very same block re-run on the CPU stream must stay < 1e-4,
+            # so rotation-plumbing bugs are still caught at full precision on every host.
+            err = np.abs(_np(y) - ref_dq).max()
+            if gpu_is_default():
+                assert err < FP32_ATOL_GPU_NAX, f"GPU NAX error {err:.3e}"
+                with mx.stream(mx.cpu):
+                    y_cpu = block(x)
+                    mx.eval(y_cpu)
+                assert np.abs(_np(y_cpu) - ref_dq).max() < FP32_ATOL_CPU
+            else:
+                assert err < FP32_ATOL_CPU
         else:
             assert np.linalg.norm(_np(y) - ref_dq) / np.linalg.norm(ref_dq) < 3e-2
 
