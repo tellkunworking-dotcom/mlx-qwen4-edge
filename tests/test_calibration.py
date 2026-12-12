@@ -250,7 +250,8 @@ def test_run_calibration_entry_point_and_rotated_model_refusal(tmp_path: Path) -
         model_loader=toy_loader(model),
         tokenizer_loader=lambda _p: ToyTokenizer(),
     )
-    assert summary["load"]["wired_limit_bytes"] is None  # CT 109: no Metal -> no-op
+    wired = summary["load"]["wired_limit_bytes"]
+    assert (isinstance(wired, int) and wired > 0) if mx.metal.is_available() else wired is None
     assert (tmp_path / "stats" / ACTIVITY_FILE).is_file()
 
     leak = tmp_path / "leak.jsonl"
