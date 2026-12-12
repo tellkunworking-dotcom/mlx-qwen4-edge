@@ -63,3 +63,16 @@
 3. **非ブロッキング**: Phase 1 の初回実装・最小動作確認をブロックしない独立検証ステップとして扱う。
 4. **定理文固定 & タイムボックス**: Antigravity が定理シグネチャ（`sorry` 付き）を起草し Gate 1 で承認する。Claude Code は定理文を変更せず **1 定理あたり上限 15 ターン / 15 分** で証明し、超過時は Gate 2 へエスカレーションする。
 5. **導入タイミングと配置先**: CT 109 への Lean 4（`elan`）導入は Gate 1 承認後の Lean 4 証明タスク着手直前とし、OS 30GB ディスク圧迫防止のため **`ELAN_HOME=/mnt/models/elan`** を指定する。
+
+## 7. Cross-Environment Anti-Rework Protocol (Mac M5 Pro ↔ CT 109)
+Linux CT 109（Builder / Claude Code）と macOS M5 Pro（Planner & Verifier / Antigravity）の環境間認識ズレによる手戻りを防ぐため、両エージェントは以下の 3 ルールを厳守すること：
+
+1. **Pre-Flight Reality Probe（Mac 専用内部構造の推測禁止）**:
+   - Mac 専用ライブラリ（`mlx_lm`, `qwen4_exp`, Metal カーネル等）または既存オンディスク成果物（`models/eval_ref/*`, `layer_*.safetensors`, `manifest.json`, `hf_progress.json` 等）に触れる実装を Claude Code へ依頼する際、Antigravity は事前に Mac M5 Pro 実機で軽量な読み取り専用ワンライナーを実行し、**実際の属性階層・テンソル形状/dtype・JSON スキーマキー**をダンプする。
+   - その実測出力をそのままプロンプト内の `## Ground Truth Contract` セクションへ埋め込むこと。Claude Code はこの契約を正として扱い、未確認のネスト属性やスキーマを推測しない。
+2. **M5 Pro GPU (NAX) Numerical Precision Contract**:
+   - **テスト:** 行列積・`gather_qmm` を含む新規浮動小数点等価性テストは、最初から 2 段許容ヘルパー（`assert_cpu_strict_and_gpu_nax`: `mx.stream(mx.cpu)` 下で厳格 IEEE FP32 `< 1e-4`、GPU デフォルト時は NAX TF32 許容 `5e-3`［単層］/ `2e-2`［多段］）を使用する。また Metal 有無で挙動が変わるテスト（`wired_limit_bytes` 等）は `mx.metal.is_available()` で分岐し、CT 109・Mac 双方で 0 failed とする。
+   - **キャリブレーション・統計累積:** Mac 上での共分散・ヘッセ行列（$X^T X$）・2 次統計累積は、M5 Pro NAX の TF32 打ち切りドリフトを防ぐため、必ず `stream=mx.cpu`（または CPU 上の FP64 累積）で実行する。
+3. **File-Based Dispatch & Sentinel Monitoring（手動コピペ禁止）**:
+   - 人間に複数 KB の長文プロンプトを手動コピペさせない。
+   - Antigravity から CT 109 へのタスク投入は、SSH/SCP で `/mnt/models/tmp/<task>-prompt.txt` を配置し、名前付き `tmux` セッション内で `claude -p` を起動して標準出力を `/mnt/models/tmp/<task>-cc.log`・終了コードを `/mnt/models/tmp/<task>.exit` へ書き出す方式を標準とする。
