@@ -1,6 +1,7 @@
 """``mlx-qwen4-edge`` CLI.
 
-``inspect`` / ``quantize`` / ``quantize-hf`` / ``verify`` (CT 109) and
+``inspect`` / ``quantize`` / ``quantize-hf`` / ``verify`` (CT 109; ``--hessian-dir`` enables
+P0-2 GPTQ), ``calibrate`` (P0-2/P0-4 Hessian + MoE activity collection, Mac) and
 ``eval-ref`` / ``eval-compare`` (ADR-001 two-pass evaluation, Mac).
 """
 
@@ -13,9 +14,16 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from mlx_qwen4_edge.calibration.collect_stats import (
+    DEFAULT_LAYERS_PER_PASS,
+    DEFAULT_MIN_TOKENS,
+    run_calibration,
+)
+from mlx_qwen4_edge.calibration.corpus import DEFAULT_SEQ_LEN, DEFAULT_TARGET_TOKENS
 from mlx_qwen4_edge.config import QuantManifest, QuantPolicy, RotationConfig
 from mlx_qwen4_edge.eval.two_pass import run_pass1_reference, run_pass2_compare
 from mlx_qwen4_edge.inspect_model import plan_model
+from mlx_qwen4_edge.quant.gptq import GPTQConfig
 from mlx_qwen4_edge.quant.pipeline import convert_hf_model, convert_model, verify_output
 from mlx_qwen4_edge.streaming import GIB, DiskGuard, RSSGuard
 
@@ -60,6 +68,18 @@ def _report(manifest: QuantManifest, out_dir: Path) -> int:
     return 0
 
 
+def _gptq_config(args: argparse.Namespace) -> GPTQConfig | None:
+    """``GPTQConfig`` from ``--gptq-*`` (``None`` without ``--hessian-dir``: P0-1 RTN path)."""
+    if args.hessian_dir is None:
+        return None
+    return GPTQConfig(
+        damp_base=args.gptq_damp,
+        min_tokens=args.gptq_min_tokens,
+        error_threshold=args.gptq_error_threshold,
+        actorder=args.gptq_actorder,
+    )
+
+
 def _cmd_quantize(args: argparse.Namespace) -> int:
     policy, rotation, guard = _quant_settings(args)
     manifest = convert_model(
@@ -70,6 +90,8 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
         guard=guard,
         model_id=args.model_id,
         max_shard_bytes=int(args.max_shard_gib * GIB),
+        hessian_dir=args.hessian_dir,
+        gptq_config=_gptq_config(args),
     )
     return _report(manifest, args.out_dir)
 
@@ -87,8 +109,28 @@ def _cmd_quantize_hf(args: argparse.Namespace) -> int:
         model_id=args.model_id,
         max_shard_bytes=int(args.max_shard_gib * GIB),
         resume=args.resume,
+        hessian_dir=args.hessian_dir,
+        gptq_config=_gptq_config(args),
     )
     return _report(manifest, args.out_dir)
+
+
+def _cmd_calibrate(args: argparse.Namespace) -> int:
+    summary = run_calibration(
+        args.model_dir,
+        args.out_dir,
+        calib_file=args.calib_file,
+        tokenizer_path=args.tokenizer,
+        target_tokens=args.target_tokens,
+        seq_len=args.seq_len,
+        layers_per_pass=args.layers_per_pass,
+        min_tokens=args.min_tokens,
+        wired_limit_gib=args.wired_limit_gib,
+        resume=args.resume,
+    )
+    keys = ("calib_sha256", "total_tokens", "experts_ge_min_tokens_ratio", "passes_run")
+    print(json.dumps({k: summary[k] for k in keys}, indent=2))
+    return 0
 
 
 def _add_quant_options(p: argparse.ArgumentParser) -> None:
@@ -101,6 +143,14 @@ def _add_quant_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--rss-limit-gib", type=float, default=13.5)
     p.add_argument("--max-shard-gib", type=float, default=2.0)
     p.add_argument("--model-id")
+    g = p.add_argument_group("GPTQ (P0-2; active only with --hessian-dir)")
+    g.add_argument(
+        "--hessian-dir", type=Path, help="calibrate output dir (layer_XX.safetensors) -> GPTQ"
+    )
+    g.add_argument("--gptq-damp", type=float, default=0.01, help="damp_base (alpha in §3-1)")
+    g.add_argument("--gptq-min-tokens", type=int, default=256, help="N_e below -> RTN fallback")
+    g.add_argument("--gptq-error-threshold", type=float, default=0.02, help="tau_max (§3-3)")
+    g.add_argument("--gptq-actorder", action="store_true", help="always use static_groups actorder")
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
@@ -179,6 +229,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_quant_options(p)
     p.set_defaults(func=_cmd_quantize_hf)
+
+    p = sub.add_parser(
+        "calibrate",
+        help="P0-2/P0-4 Mac calibration: unrotated layer Hessians + MoE routing activity",
+    )
+    p.add_argument("model_dir", type=Path, help="UNROTATED model (e.g. B0 4-bit)")
+    p.add_argument("out_dir", type=Path)
+    p.add_argument(
+        "--calib-file",
+        type=Path,
+        required=True,
+        help='JSONL {"text": ..., "domain": "ja"|"en"|"code"|"math"} or plain text lines',
+    )
+    p.add_argument("--target-tokens", type=int, default=DEFAULT_TARGET_TOKENS)
+    p.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
+    p.add_argument("--layers-per-pass", type=int, default=DEFAULT_LAYERS_PER_PASS)
+    p.add_argument("--min-tokens", type=int, default=DEFAULT_MIN_TOKENS)
+    p.add_argument("--tokenizer", type=Path, help="tokenizer dir (default: model_dir)")
+    p.add_argument(
+        "--wired-limit-gib", type=float, help="mx.set_wired_limit (default: system limit)"
+    )
+    p.add_argument(
+        "--no-resume",
+        dest="resume",
+        action="store_false",
+        help="recollect layers even if a valid layer_XX.safetensors exists",
+    )
+    p.set_defaults(func=_cmd_calibrate)
 
     p = sub.add_parser("verify", help="check quantized output against manifest.json")
     p.add_argument("out_dir", type=Path)

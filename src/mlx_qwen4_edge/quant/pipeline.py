@@ -13,6 +13,7 @@ import logging
 import shutil
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import mlx.core as mx
 from huggingface_hub.errors import EntryNotFoundError
@@ -34,6 +35,8 @@ from mlx_qwen4_edge.inspect_model import (
     plan_model,
 )
 from mlx_qwen4_edge.quant.affine import TensorDecision, decide, quantize_affine
+from mlx_qwen4_edge.quant.gptq import GPTQConfig
+from mlx_qwen4_edge.quant.gptq_pipeline import GPTQRunner, write_report
 from mlx_qwen4_edge.rotation.hadamard import rotate_down, rotate_gate_up, split_gate_up
 from mlx_qwen4_edge.streaming import (
     GIB,
@@ -83,6 +86,7 @@ def _convert_tensor(
     policy: QuantPolicy,
     rot: RotationConfig,
     writer: ShardedSafetensorsWriter,
+    gptq: GPTQRunner | None = None,
 ) -> None:
     if decision.action == "skip":
         return
@@ -96,15 +100,39 @@ def _convert_tensor(
     else:
         plain: list[tuple[str, mx.array, RotationKind]] = [(info.name, arr, "none")]
         weights = iter(plain)
+    use_gptq = gptq is not None and info.category == TensorCategory.MOE_ROUTED_EXPERTS
     for packed_key, w, rotation in weights:
-        qt = quantize_affine(
-            w, bits=decision.bits, group_size=decision.group_size, scale_dtype=policy.scale_dtype
-        )
+        if use_gptq:
+            assert gptq is not None
+            qt = gptq.quantize(
+                info.name,
+                packed_key,
+                w,
+                rotation,
+                bits=decision.bits,
+                group_size=decision.group_size,
+                scale_dtype=policy.scale_dtype,
+            )
+        else:
+            qt = quantize_affine(
+                w,
+                bits=decision.bits,
+                group_size=decision.group_size,
+                scale_dtype=policy.scale_dtype,
+            )
         del w
         record.rotation = rotation
         for key, out in qt.outputs(packed_key).items():
             record.outputs[key] = writer.add(key, out)
         del qt
+
+
+def _gptq_runner(hessian_dir: Path | None, config: GPTQConfig | None) -> GPTQRunner | None:
+    if hessian_dir is None:
+        if config is not None:
+            logger.warning("gptq_config given without hessian_dir: GPTQ disabled (P0-1 RTN)")
+        return None
+    return GPTQRunner(hessian_dir, config)
 
 
 def convert_model(
@@ -116,18 +144,28 @@ def convert_model(
     guard: RSSGuard | None = None,
     model_id: str | None = None,
     max_shard_bytes: int = 2 * GIB,
+    hessian_dir: Path | None = None,
+    gptq_config: GPTQConfig | None = None,
 ) -> QuantManifest:
-    """Quantize every tensor of ``model_dir`` one at a time and write ``out_dir``."""
+    """Quantize every tensor of ``model_dir`` one at a time and write ``out_dir``.
+
+    With ``hessian_dir`` the routed experts go through streaming layer-wise GPTQ
+    (``gptq_report.json`` is written next to the manifest); without it the output is
+    identical to P0-1.
+    """
     policy = policy or QuantPolicy()
     rotation = rotation or RotationConfig()
     rss_guard = guard if guard is not None else RSSGuard()
+    gptq = _gptq_runner(hessian_dir, gptq_config)
     plan = plan_model(model_dir)
     records: list[TensorQuantRecord] = []
 
     with ShardedSafetensorsWriter(out_dir, max_shard_bytes=max_shard_bytes) as writer:
         for shard in plan.shards:
-            records.extend(_convert_shard(shard, policy, rotation, rss_guard, writer))
+            records.extend(_convert_shard(shard, policy, rotation, rss_guard, writer, gptq))
 
+    if gptq is not None:
+        write_report(out_dir, gptq.entries, gptq.config, gptq.hessian_dir, gptq.calib_sha256)
     manifest = QuantManifest(
         model_id=model_id or model_dir.name,
         policy=policy,
@@ -146,6 +184,7 @@ def _convert_shard(
     rotation: RotationConfig,
     rss_guard: RSSGuard,
     writer: ShardedSafetensorsWriter,
+    gptq: GPTQRunner | None = None,
 ) -> list[TensorQuantRecord]:
     """Stream one input shard tensor-by-tensor through ``decide`` + ``_convert_tensor``."""
     logger.info("shard %s (%d tensors)", shard.path.name, len(shard.tensors))
@@ -163,7 +202,7 @@ def _convert_shard(
             group_size=decision.group_size,
             note=decision.note,
         )
-        _convert_tensor(info, arr, record, decision, policy, rotation, writer)
+        _convert_tensor(info, arr, record, decision, policy, rotation, writer, gptq)
         del arr
         rss_guard.check(f"converted {info.name}")
         records.append(record)
@@ -173,6 +212,7 @@ def _convert_shard(
 # ----------------------------------------------------------------------------- HF streaming
 SOURCE_INDEX_FILE = "source.safetensors.index.json"  # copy of the upstream index
 PROGRESS_FILE = "hf_progress.json"  # resume checkpoint (one entry per completed input shard)
+GPTQ_PROGRESS_FILE = "gptq_progress.json"  # per input shard GPTQ report entries (GPTQ only)
 STAGE_DIR = ".hf_stage"  # per-shard download cache; wiped after every shard
 META_FILES = (
     "config.json",
@@ -217,9 +257,25 @@ class HFProgress(BaseModel):
     peak_rss_bytes: int = 0
 
 
-def _fingerprint(policy: QuantPolicy, rotation: RotationConfig, max_shard_bytes: int) -> str:
+def _fingerprint(
+    policy: QuantPolicy,
+    rotation: RotationConfig,
+    max_shard_bytes: int,
+    gptq: GPTQRunner | None = None,
+) -> str:
+    """Resume key. Without GPTQ the blob (and hash) is byte-identical to P0-1 checkpoints."""
     blob = f"{policy.model_dump_json()}|{rotation.model_dump_json()}|{max_shard_bytes}"
+    if gptq is not None:
+        blob += f"|gptq={gptq.config.model_dump_json()}|hessian=1|calib={gptq.calib_sha256}"
     return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def _load_gptq_progress(out_dir: Path, resume: bool) -> dict[str, list[dict[str, Any]]]:
+    path = out_dir / GPTQ_PROGRESS_FILE
+    if not (resume and path.exists()):
+        return {}
+    data: dict[str, list[dict[str, Any]]] = json.loads(path.read_text())
+    return data
 
 
 def _output_prefix(source_shard: str) -> str:
@@ -305,18 +361,22 @@ def convert_hf_model(
     max_shard_bytes: int = 2 * GIB,
     resume: bool = True,
     download: Downloader = hf_download,
+    hessian_dir: Path | None = None,
+    gptq_config: GPTQConfig | None = None,
 ) -> QuantManifest:
     """HF streaming conversion: fetch ONE input shard, convert it, purge it, checkpoint, repeat.
 
     At most one original shard is on disk at any time (Plan 001 §4-1 disk budget). Output
     shards are named ``q-<input stem>-NNNNN.safetensors`` so a re-run of an input shard
     overwrites exactly its own files; ``resume`` skips shards whose checkpoint entry still
-    matches valid outputs on disk.
+    matches valid outputs on disk. With ``hessian_dir``, per-shard GPTQ report entries are
+    checkpointed in ``gptq_progress.json`` so ``gptq_report.json`` covers resumed shards too.
     """
     policy = policy or QuantPolicy()
     rotation = rotation or RotationConfig()
     rss_guard = guard if guard is not None else RSSGuard()
     disk = disk_guard if disk_guard is not None else DiskGuard()
+    gptq = _gptq_runner(hessian_dir, gptq_config)
     model_id = model_id or repo_id
     stage = out_dir / STAGE_DIR
 
@@ -326,7 +386,7 @@ def convert_hf_model(
         logger.warning("removed stale temporary file %s", p.name)
     shutil.rmtree(stage, ignore_errors=True)  # a crashed run may have left a whole shard here
 
-    fingerprint = _fingerprint(policy, rotation, max_shard_bytes)
+    fingerprint = _fingerprint(policy, rotation, max_shard_bytes, gptq)
     progress = HFProgress(repo_id=repo_id, revision=revision, fingerprint=fingerprint)
     ckpt = out_dir / PROGRESS_FILE
     if resume and ckpt.exists():
@@ -344,6 +404,9 @@ def convert_hf_model(
         if name not in source_shards or not _shard_outputs_valid(out_dir, progress.completed[name]):
             logger.warning("checkpoint entry %s is stale; reconverting", name)
             del progress.completed[name]
+    gptq_done = {
+        k: v for k, v in _load_gptq_progress(out_dir, resume).items() if k in progress.completed
+    }
 
     manifest = _write_state(out_dir, progress, policy, rotation, model_id)
     for name in source_shards:
@@ -355,10 +418,16 @@ def convert_hf_model(
         for stale in out_dir.glob(f"{prefix}-*.safetensors"):
             stale.unlink()  # partial outputs of an interrupted attempt at this shard
         path: Path | None = None
+        first_entry = len(gptq.entries) if gptq is not None else 0
         try:
             path = download(repo_id, name, revision, stage)
             writer = ShardedSafetensorsWriter(out_dir, max_shard_bytes, prefix=prefix)
-            records = _convert_shard(inspect_shard(path), policy, rotation, rss_guard, writer)
+            shard = inspect_shard(path)
+            records = (  # no-GPTQ call kept identical to P0-1 (5 positional args)
+                _convert_shard(shard, policy, rotation, rss_guard, writer)
+                if gptq is None
+                else _convert_shard(shard, policy, rotation, rss_guard, writer, gptq)
+            )
             writer.flush()
             outputs = sorted(set(writer.weight_map.values()))
         finally:
@@ -367,7 +436,14 @@ def convert_hf_model(
             shutil.rmtree(stage, ignore_errors=True)
         progress.completed[name] = ShardProgress(outputs=outputs, records=records)
         progress.peak_rss_bytes = max(progress.peak_rss_bytes, rss_guard.peak_bytes)
+        if gptq is not None:  # checkpoint the shard's GPTQ entries BEFORE the progress file
+            gptq_done[name] = gptq.entries[first_entry:]
+            atomic_write_text(out_dir / GPTQ_PROGRESS_FILE, json.dumps(gptq_done))
         manifest = _write_state(out_dir, progress, policy, rotation, model_id)
+
+    if gptq is not None:
+        entries = [e for k in sorted(gptq_done) for e in gptq_done[k]]
+        write_report(out_dir, entries, gptq.config, gptq.hessian_dir, gptq.calib_sha256)
 
     logger.info(
         "hf done: %d records, peak RSS %.2f GiB",
