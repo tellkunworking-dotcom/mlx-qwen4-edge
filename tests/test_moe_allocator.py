@@ -57,6 +57,7 @@ def _solve(
     *,
     bit2_penalty: float = 1.0,
     min_hot_bits: int | None = None,
+    min_bits: int = 2,
 ) -> AllocationPlan:
     return solve_allocation(
         act,
@@ -66,6 +67,7 @@ def _solve(
         group_size=TOY_G,
         bit2_penalty=bit2_penalty,
         min_hot_bits=min_hot_bits,
+        min_bits=min_bits,
     ).plan
 
 
@@ -242,6 +244,24 @@ def test_min_hot_bits_floor_and_summary() -> None:
     total = s.total.bits_2 + s.total.bits_3 + s.total.bits_4
     assert total == 2 * 3 * 64
     assert s.loss_delta_vs_uniform3 == pytest.approx(s.expected_loss - s.uniform3_loss)
+
+
+def test_min_bits_3_excludes_2bit_and_obeys_budget() -> None:
+    act, errors = synthetic(n_layers=2, n_exp=16, seed=3)
+    floor3 = sum(2 * 16 * matrix_bytes(*TOY_DIMS[p], 3, TOY_G, "bfloat16") for p in PROJS)
+    budget = floor3 + 30 * _step()
+    plan = _solve(act, errors, budget, min_bits=3)
+    bits = _bits(plan)
+    assert plan.candidates == [3, 4] and plan.summary.total.bits_2 == 0
+    assert bits.min() == 3 and bits.max() == 4
+    assert plan.moe_allocated_bytes <= budget
+    assert AllocationPlan.model_validate_json(plan.to_json()).candidates == [3, 4]
+    with pytest.raises(ValueError, match="infeasible"):
+        _solve(act, errors, floor3 - 1, min_bits=3)
+    with pytest.raises(ValueError, match="min_bits must be"):
+        _solve(act, errors, budget, min_bits=4)
+    with pytest.raises(ValueError, match="min_hot_bits=2"):
+        _solve(act, errors, budget, min_bits=3, min_hot_bits=2)
 
 
 def test_qwen4_scale_solve_is_fast() -> None:

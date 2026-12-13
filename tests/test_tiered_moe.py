@@ -142,10 +142,10 @@ def test_tiered_call_is_zero_sync_and_compiles(sorted_indices: bool) -> None:
     else:
         x = mx.random.normal((1, 1, 1, 1, 64), key=mx.random.key(6))
         idx = mx.array([[[1, 4]]], dtype=mx.uint32)
-    eager = layer(x, idx, sorted_indices=sorted_indices)
-
     compiled = mx.compile(lambda a, i: layer(a, i, sorted_indices=sorted_indices))
+    # Both on the CPU stream (IEEE FP32): Apple-GPU Metal matmuls may run in TF32 (M5 NAX).
     with mx.stream(mx.cpu):
+        eager = layer(x, idx, sorted_indices=sorted_indices)
         got = compiled(x, idx)
         assert np.abs(np.array(got) - np.array(eager)).max() < 1e-5
 

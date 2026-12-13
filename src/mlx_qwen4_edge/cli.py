@@ -170,6 +170,7 @@ def _cmd_allocate(args: argparse.Namespace) -> int:
         scale_dtype=args.scale_dtype,
         bit2_penalty=args.bit2_penalty,
         min_hot_bits=args.min_hot_bits,
+        min_bits=args.min_bits,
     )
     plan = result.plan
     args.out_allocation.parent.mkdir(parents=True, exist_ok=True)
@@ -231,6 +232,13 @@ def _add_allocate_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         type=int,
         choices=(3, 4),
         help="floor for the top-1%% hottest (layer, expert) pairs (default: pure MCKP)",
+    )
+    p.add_argument(
+        "--min-bits",
+        type=int,
+        choices=(2, 3),
+        default=2,
+        help="lowest expert width (3 => {3,4}-bit only, <= 2 buckets, faster decode)",
     )
     p.add_argument("--hidden-size", type=int, default=2048)
     p.add_argument("--moe-intermediate-size", type=int, default=512)

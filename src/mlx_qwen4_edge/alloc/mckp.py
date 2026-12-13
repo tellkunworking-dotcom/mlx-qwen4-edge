@@ -328,13 +328,22 @@ def solve_allocation(
     bit2_penalty: float = 1.0,
     min_hot_bits: int | None = None,
     hot_fraction: float = HOT_FRACTION,
+    min_bits: int = 2,
 ) -> SolveResult:
-    """Greedy MCKP (exact for uniform upgrade costs); see module docstring."""
+    """Greedy MCKP (exact for uniform upgrade costs); see module docstring.
+
+    ``min_bits=3`` restricts every expert to {3, 4} bits (<= 2 buckets, no 2-bit).
+    """
     t0 = time.perf_counter()
     if bit2_penalty <= 0:
         raise ValueError("bit2_penalty must be > 0")
     if min_hot_bits is not None and min_hot_bits not in CANDIDATE_BITS:
         raise ValueError(f"min_hot_bits must be one of {CANDIDATE_BITS}")
+    if min_bits not in (2, 3):
+        raise ValueError("min_bits must be 2 or 3")
+    if min_hot_bits is not None and min_hot_bits < min_bits:
+        raise ValueError(f"min_hot_bits={min_hot_bits} < min_bits={min_bits}")
+    candidates = [b for b in CANDIDATE_BITS if b >= min_bits]
     dims = dict(dims or qwen4_dims())
     w = loss_weights(activity, errors)
     n_layers, n_proj, n_exp = w.shape
@@ -343,7 +352,8 @@ def solve_allocation(
         p: {b: matrix_bytes(*dims[p], b, group_size, scale_dtype) for b in CANDIDATE_BITS}
         for p in PROJS
     }
-    for p in PROJS:  # convexity: per-item marginal gain per byte must decrease 2->3 -> 3->4
+    # convexity: per-item marginal gain per byte must decrease 2->3 -> 3->4 (moot if no 2-bit)
+    for p in PROJS if min_bits == 2 else ():
         g23 = (scales[2] - scales[3]) / (cost[p][3] - cost[p][2])
         g34 = (scales[3] - scales[4]) / (cost[p][4] - cost[p][3])
         if g23 < g34:
@@ -351,9 +361,9 @@ def solve_allocation(
                 f"bit2_penalty={bit2_penalty} makes {p} non-convex (2->3 gain/byte < 3->4)"
             )
 
-    bits = np.full((n_layers, n_proj, n_exp), 2, dtype=np.int64)
+    bits = np.full((n_layers, n_proj, n_exp), min_bits, dtype=np.int64)
     act = activity.activity()
-    if min_hot_bits is not None and min_hot_bits > 2:
+    if min_hot_bits is not None and min_hot_bits > min_bits:
         n_hot = max(1, math.ceil(hot_fraction * act.size))
         hot = np.argsort(-act.ravel(), kind="stable")[:n_hot]
         hl, he = np.unravel_index(hot, act.shape)
@@ -415,6 +425,7 @@ def solve_allocation(
         moe_allocated_bytes=int(used),
         bit2_penalty=bit2_penalty,
         min_hot_bits=min_hot_bits,
+        candidates=candidates,
         summary=summary,
         layers={
             str(layer): {p: [int(x) for x in bits[li, pi]] for pi, p in enumerate(PROJS)}
