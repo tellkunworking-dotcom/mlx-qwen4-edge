@@ -32,6 +32,11 @@ import mlx.nn as nn
 import psutil
 
 from mlx_qwen4_edge.rotation.hadamard import rotate_activation
+from mlx_qwen4_edge.runtime.tiered_moe import (
+    QuantizedBucketLinear,
+    TieredBucketSwitchLinear,
+    tiered_specs_from_weights,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +126,8 @@ def quantize_like_weights(model: nn.Module, weights: Mapping[str, mx.array]) -> 
     counts: dict[str, int] = {}
 
     def predicate(path: str, module: nn.Module) -> dict[str, int] | bool:
+        if isinstance(module, (TieredBucketSwitchLinear, QuantizedBucketLinear)):
+            return False  # already quantized buckets (patch_tiered_moe)
         weight = getattr(module, "weight", None)
         if weight is None:
             return False
@@ -132,6 +139,38 @@ def quantize_like_weights(model: nn.Module, weights: Mapping[str, mx.array]) -> 
         return cfg
 
     nn.quantize(model, class_predicate=predicate)
+    return dict(sorted(counts.items()))
+
+
+def patch_tiered_moe(model: nn.Module, weights: Mapping[str, mx.array]) -> dict[str, int]:
+    """Swap every projection that has ``<path>.bucket_id`` in ``weights`` for a
+    ``TieredBucketSwitchLinear`` (bits / group size / bucket sizes inferred from the bucket
+    tensors, ``d_in`` from the module being replaced). Uniform projections are untouched.
+
+    Returns counts per ``"<b1>+<b2>..bit/g<g>"`` (``tiered_module_counts``).
+    """
+    stems = sorted(k.removesuffix(".bucket_id") for k in weights if k.endswith(".bucket_id"))
+    if not stems:
+        return {}
+    modules = dict(model.named_modules())
+    counts: dict[str, int] = {}
+    for stem in stems:
+        parent_path, _, attr = stem.rpartition(".")
+        parent = modules.get(parent_path)
+        old = parent.get(attr) if parent is not None else None
+        if parent is None or old is None:
+            raise ValueError(f"tiered tensors for {stem} but no such module in the model")
+        weight = getattr(old, "weight", None)
+        if weight is None:
+            raise ValueError(f"{stem}: cannot infer input dims from {type(old).__name__}")
+        input_dims = int(weight.shape[-1])
+        specs, n, d_out, sd = tiered_specs_from_weights(stem, input_dims, weights)
+        if tuple(weight.shape[:-1]) != (n, d_out):
+            raise ValueError(f"{stem}: module shape {tuple(weight.shape)} vs tiered [{n}, {d_out}]")
+        parent[attr] = TieredBucketSwitchLinear(input_dims, d_out, n, specs, sd)
+        groups = sorted({g for _, g in specs.values()})
+        tag = "+".join(str(b) for b in sorted(specs)) + "bit/g" + "+".join(map(str, groups))
+        counts[tag] = counts.get(tag, 0) + 1
     return dict(sorted(counts.items()))
 
 
@@ -237,6 +276,7 @@ def load_qwen4_model(
     weights = remap_expert_keys(weights)
     if hasattr(model, "sanitize"):
         weights = model.sanitize(weights)
+    tiered_counts = patch_tiered_moe(model, weights)  # P0-4 mixed-bit (no-op for E1/E2/B0)
     quant_counts = quantize_like_weights(model, weights)
     model.load_weights(list(weights.items()), strict=True)
     del weights
@@ -257,6 +297,7 @@ def load_qwen4_model(
         "rotated": rotated,
         "patched_moe_layers": patched,
         "quant_module_counts": quant_counts,
+        "tiered_module_counts": tiered_counts,
         "active_mem_gib": mx.get_active_memory() / GIB,
         "peak_load_mem_gib": mx.get_peak_memory() / GIB,
         "process_rss_gib": psutil.Process().memory_info().rss / GIB,
