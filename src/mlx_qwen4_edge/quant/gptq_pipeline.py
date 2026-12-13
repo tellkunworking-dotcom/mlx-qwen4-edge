@@ -18,7 +18,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -41,9 +41,11 @@ from mlx_qwen4_edge.quant.gptq import (
     GPTQConfig,
     GPTQStats,
     HessianContext,
+    gptq_expert_codes,
     quantize_experts_gptq,
     rotate_covariance_wht,
 )
+from mlx_qwen4_edge.quant.tiered import TieredQuantizedTensor, tiered_from_codes
 from mlx_qwen4_edge.streaming import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -59,6 +61,14 @@ _STATUSES = (
     "fallback_rtn_cholesky",
     "fallback_rtn_worse",
 )
+
+
+def expert_layer_index(source_name: str) -> int:
+    """Layer ``L`` of a ``layers.<L>.mlp.experts.*`` routed-expert tensor name."""
+    m = _LAYER_RE.search(source_name)
+    if m is None:
+        raise ValueError(f"cannot infer layer index from {source_name}")
+    return int(m.group(1))
 
 
 def hessian_calib_sha256(hessian_dir: Path) -> str:
@@ -96,14 +106,12 @@ class GPTQRunner:
         w: mx.array,
         rotation: RotationKind,
         *,
-        bits: int,
+        bits: int | Sequence[int],
         group_size: int,
         scale_dtype: ScaleDType,
-    ) -> QuantizedTensor:
-        m = _LAYER_RE.search(source_name)
-        if m is None:
-            raise ValueError(f"cannot infer layer index from {source_name}")
-        layer = int(m.group(1))
+    ) -> QuantizedTensor | TieredQuantizedTensor:
+        """``bits`` int -> stacked ``QuantizedTensor``; per-expert list (P0-4) -> tiered."""
+        layer = expert_layer_index(source_name)
         proj = packed_key.removesuffix(".weight").rpartition(".")[2]
         path = layer_file(self.hessian_dir, layer)
         if not path.is_file():
@@ -125,10 +133,21 @@ class GPTQRunner:
         else:
             raise ValueError(f"unsupported routed-expert projection {packed_key}")
 
-        qt, stats = quantize_experts_gptq(
-            w, context_for, bits=bits, group_size=group_size, scale_dtype=scale_dtype
-        )
-        self.entries.append(_entry(source_name, packed_key, layer, proj, rotation, stats, n_tokens))
+        qt: QuantizedTensor | TieredQuantizedTensor
+        if isinstance(bits, int):
+            qt, stats = quantize_experts_gptq(
+                w, context_for, bits=bits, group_size=group_size, scale_dtype=scale_dtype
+            )
+        else:
+            codes, stats = gptq_expert_codes(
+                w, context_for, bits=bits, group_size=group_size, scale_dtype=scale_dtype
+            )
+            qt = tiered_from_codes(codes, bits, group_size=group_size, scale_dtype=scale_dtype)
+            del codes
+        entry = _entry(source_name, packed_key, layer, proj, rotation, stats, n_tokens)
+        if not isinstance(bits, int):
+            entry["allocated_bits"] = [int(b) for b in bits]  # never reused as an E_3 source
+        self.entries.append(entry)
         if proj != "gate_proj":  # gate -> up share the input factor; drop after up / down
             self._in_cache = None
         del context_for

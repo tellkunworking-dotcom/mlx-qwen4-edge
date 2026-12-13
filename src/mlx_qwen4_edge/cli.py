@@ -1,7 +1,8 @@
 """``mlx-qwen4-edge`` CLI.
 
 ``inspect`` / ``quantize`` / ``quantize-hf`` / ``verify`` (CT 109; ``--hessian-dir`` enables
-P0-2 GPTQ), ``calibrate`` (P0-2/P0-4 Hessian + MoE activity collection, Mac) and
+P0-2 GPTQ), ``allocate`` (P0-4 MCKP mixed-bit allocation, CT 109),
+``calibrate`` (P0-2/P0-4 Hessian + MoE activity collection, Mac) and
 ``eval-ref`` / ``eval-compare`` (ADR-001 two-pass evaluation, Mac).
 """
 
@@ -14,6 +15,14 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from mlx_qwen4_edge.alloc.mckp import (
+    QWEN4_FIXED_GIB,
+    load_activity,
+    load_gptq_errors,
+    moe_budget_from_total,
+    qwen4_dims,
+    solve_allocation,
+)
 from mlx_qwen4_edge.calibration.collect_stats import (
     DEFAULT_LAYERS_PER_PASS,
     DEFAULT_MIN_TOKENS,
@@ -25,7 +34,7 @@ from mlx_qwen4_edge.eval.two_pass import run_pass1_reference, run_pass2_compare
 from mlx_qwen4_edge.inspect_model import plan_model
 from mlx_qwen4_edge.quant.gptq import GPTQConfig
 from mlx_qwen4_edge.quant.pipeline import convert_hf_model, convert_model, verify_output
-from mlx_qwen4_edge.streaming import GIB, DiskGuard, RSSGuard
+from mlx_qwen4_edge.streaming import GIB, DiskGuard, RSSGuard, atomic_write_text
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -50,7 +59,10 @@ def _quant_settings(args: argparse.Namespace) -> tuple[QuantPolicy, RotationConf
         policy = QuantPolicy.model_validate_json(Path(args.policy).read_text())
     else:
         policy = QuantPolicy.p0_1_default(
-            group_size=args.group_size, include_vision=args.include_vision
+            group_size=args.group_size,
+            include_vision=args.include_vision,
+            ple_bits=args.ple_bits,
+            ple_group_size=args.ple_group_size,
         )
     rotation = RotationConfig(
         hidden_size=args.hidden_size, moe_intermediate_size=args.moe_intermediate_size
@@ -92,6 +104,7 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
         max_shard_bytes=int(args.max_shard_gib * GIB),
         hessian_dir=args.hessian_dir,
         gptq_config=_gptq_config(args),
+        allocation_path=args.allocation,
     )
     return _report(manifest, args.out_dir)
 
@@ -111,6 +124,7 @@ def _cmd_quantize_hf(args: argparse.Namespace) -> int:
         resume=args.resume,
         hessian_dir=args.hessian_dir,
         gptq_config=_gptq_config(args),
+        allocation_path=args.allocation,
     )
     return _report(manifest, args.out_dir)
 
@@ -133,10 +147,117 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_allocate(args: argparse.Namespace) -> int:
+    activity = load_activity(args.activity)
+    errors = load_gptq_errors(args.gptq_report)
+    ple_bytes: int | None = None
+    if args.total_budget_gib is not None:
+        moe_budget, ple_bytes = moe_budget_from_total(
+            int(args.total_budget_gib * GIB),
+            ple_bits=args.ple_bits,
+            ple_group_size=args.ple_group_size,
+            scale_dtype=args.scale_dtype,
+            fixed_bytes=int(args.fixed_gib * GIB),
+        )
+    else:
+        moe_budget = int(args.moe_budget_gib * GIB)
+    result = solve_allocation(
+        activity,
+        errors,
+        moe_budget_bytes=moe_budget,
+        dims=qwen4_dims(args.hidden_size, args.moe_intermediate_size),
+        group_size=args.group_size,
+        scale_dtype=args.scale_dtype,
+        bit2_penalty=args.bit2_penalty,
+        min_hot_bits=args.min_hot_bits,
+        min_bits=args.min_bits,
+    )
+    plan = result.plan
+    args.out_allocation.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(args.out_allocation, plan.to_json())
+    s = plan.summary
+    report: dict[str, object] = {
+        "out": str(args.out_allocation),
+        "solve_sec": round(result.solve_sec, 4),
+        "variables": int(sum(len(v) for p in plan.layers.values() for v in p.values())),
+        "moe_budget_gib": round(plan.moe_budget_bytes / GIB, 4),
+        "moe_allocated_gib": round(plan.moe_allocated_bytes / GIB, 4),
+        "uniform3_moe_gib": round(s.uniform3_bytes / GIB, 4),
+        "per_proj": {p: v.model_dump() for p, v in s.per_proj.items()},
+        "total": s.total.model_dump(),
+        "expected_loss": s.expected_loss,
+        "uniform3_loss": s.uniform3_loss,
+        "loss_delta_vs_uniform3": s.loss_delta_vs_uniform3,
+        "loss_ratio_vs_uniform3": s.loss_ratio_vs_uniform3,
+        "top1pct_hot_min_bits": s.top1pct_hot_min_bits,
+    }
+    if ple_bytes is not None:
+        total = plan.moe_allocated_bytes + ple_bytes + int(args.fixed_gib * GIB)
+        report |= {
+            "ple_gib": round(ple_bytes / GIB, 4),
+            "fixed_gib": args.fixed_gib,
+            "expected_total_loaded_gib": round(total / GIB, 4),
+        }
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def _add_allocate_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p = sub.add_parser(
+        "allocate", help="P0-4 MCKP auto mixed-bit (2/3/4) allocation from activity + GPTQ report"
+    )
+    p.add_argument("activity", type=Path, help="moe_activity.safetensors (calibrate output)")
+    p.add_argument("gptq_report", type=Path, help="uniform 3-bit P0-2 gptq_report.json")
+    p.add_argument("out_allocation", type=Path, help="allocation.json to write")
+    budget = p.add_mutually_exclusive_group(required=True)
+    budget.add_argument("--moe-budget-gib", type=float, help="routed-expert byte budget")
+    budget.add_argument(
+        "--total-budget-gib",
+        type=float,
+        help="whole-model budget; PLE (--ple-bits/--ple-group-size) + fixed bytes subtracted",
+    )
+    p.add_argument("--ple-bits", type=int, choices=(2, 3, 4), default=3)
+    p.add_argument("--ple-group-size", type=int, default=64)
+    p.add_argument(
+        "--fixed-gib",
+        type=float,
+        default=QWEN4_FIXED_GIB,
+        help="non-expert, non-PLE loaded bytes (E2 measured, docs/experiments/004)",
+    )
+    p.add_argument("--group-size", type=int, default=64)
+    p.add_argument("--bit2-penalty", type=float, default=1.0)
+    p.add_argument("--scale-dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
+    p.add_argument(
+        "--min-hot-bits",
+        type=int,
+        choices=(3, 4),
+        help="floor for the top-1%% hottest (layer, expert) pairs (default: pure MCKP)",
+    )
+    p.add_argument(
+        "--min-bits",
+        type=int,
+        choices=(2, 3),
+        default=2,
+        help="lowest expert width (3 => {3,4}-bit only, <= 2 buckets, faster decode)",
+    )
+    p.add_argument("--hidden-size", type=int, default=2048)
+    p.add_argument("--moe-intermediate-size", type=int, default=512)
+    p.set_defaults(func=_cmd_allocate)
+
+
 def _add_quant_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--policy", help="QuantPolicy JSON (overrides --group-size/--include-vision)")
     p.add_argument("--group-size", type=int, default=64)
     p.add_argument("--include-vision", action="store_true")
+    p.add_argument("--ple-bits", type=int, choices=(2, 3, 4), default=3, help="PLE table bits")
+    p.add_argument(
+        "--ple-group-size", type=int, default=None, help="PLE group size (default: --group-size)"
+    )
+    p.add_argument(
+        "--allocation",
+        type=Path,
+        help="P0-4 allocation.json -> per-expert 2/3/4-bit tiered routed experts",
+    )
     p.add_argument("--hidden-size", type=int, default=2048)
     p.add_argument("--moe-intermediate-size", type=int, default=512)
     p.add_argument("--rss-warn-gib", type=float, default=12.0)
@@ -257,6 +378,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="recollect layers even if a valid layer_XX.safetensors exists",
     )
     p.set_defaults(func=_cmd_calibrate)
+
+    _add_allocate_parser(sub)
 
     p = sub.add_parser("verify", help="check quantized output against manifest.json")
     p.add_argument("out_dir", type=Path)

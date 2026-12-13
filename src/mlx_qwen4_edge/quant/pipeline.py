@@ -10,15 +10,19 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import shutil
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
+import numpy as np
 from huggingface_hub.errors import EntryNotFoundError
 from pydantic import BaseModel, ConfigDict, Field
+from safetensors import safe_open
 
+from mlx_qwen4_edge.alloc.mckp import ALLOCATION_FILE, AllocationPlan
 from mlx_qwen4_edge.config import (
     QuantManifest,
     QuantPolicy,
@@ -34,9 +38,10 @@ from mlx_qwen4_edge.inspect_model import (
     inspect_shard,
     plan_model,
 )
-from mlx_qwen4_edge.quant.affine import TensorDecision, decide, quantize_affine
+from mlx_qwen4_edge.quant.affine import QuantizedTensor, TensorDecision, decide, quantize_affine
 from mlx_qwen4_edge.quant.gptq import GPTQConfig
-from mlx_qwen4_edge.quant.gptq_pipeline import GPTQRunner, write_report
+from mlx_qwen4_edge.quant.gptq_pipeline import GPTQRunner, expert_layer_index, write_report
+from mlx_qwen4_edge.quant.tiered import TieredQuantizedTensor, quantize_tiered_rtn
 from mlx_qwen4_edge.rotation.hadamard import rotate_down, rotate_gate_up, split_gate_up
 from mlx_qwen4_edge.streaming import (
     GIB,
@@ -87,6 +92,7 @@ def _convert_tensor(
     rot: RotationConfig,
     writer: ShardedSafetensorsWriter,
     gptq: GPTQRunner | None = None,
+    alloc: AllocationPlan | None = None,
 ) -> None:
     if decision.action == "skip":
         return
@@ -100,8 +106,16 @@ def _convert_tensor(
     else:
         plain: list[tuple[str, mx.array, RotationKind]] = [(info.name, arr, "none")]
         weights = iter(plain)
-    use_gptq = gptq is not None and info.category == TensorCategory.MOE_ROUTED_EXPERTS
+    is_expert = info.category == TensorCategory.MOE_ROUTED_EXPERTS
+    use_gptq = gptq is not None and is_expert
+    emitted: set[int] = set()
     for packed_key, w, rotation in weights:
+        # P0-4: per-expert widths from allocation.json; uniform widths stay plain keys.
+        bits: int | list[int] = decision.bits
+        if alloc is not None and is_expert:
+            bits = _allocated_bits(alloc, info.name, packed_key, w, decision, policy)
+            emitted.update([bits] if isinstance(bits, int) else bits)
+        qt: QuantizedTensor | TieredQuantizedTensor
         if use_gptq:
             assert gptq is not None
             qt = gptq.quantize(
@@ -109,22 +123,60 @@ def _convert_tensor(
                 packed_key,
                 w,
                 rotation,
-                bits=decision.bits,
+                bits=bits,
                 group_size=decision.group_size,
                 scale_dtype=policy.scale_dtype,
             )
-        else:
+        elif isinstance(bits, int):
             qt = quantize_affine(
-                w,
-                bits=decision.bits,
-                group_size=decision.group_size,
-                scale_dtype=policy.scale_dtype,
+                w, bits=bits, group_size=decision.group_size, scale_dtype=policy.scale_dtype
+            )
+        else:
+            qt = quantize_tiered_rtn(
+                w, bits, group_size=decision.group_size, scale_dtype=policy.scale_dtype
             )
         del w
         record.rotation = rotation
         for key, out in qt.outputs(packed_key).items():
             record.outputs[key] = writer.add(key, out)
         del qt
+    if emitted:
+        record.bucket_bits = sorted(emitted)
+
+
+def _allocated_bits(
+    alloc: AllocationPlan,
+    source_name: str,
+    packed_key: str,
+    w: mx.array,
+    decision: TensorDecision,
+    policy: QuantPolicy,
+) -> int | list[int]:
+    """Allocated widths for one projection: an ``int`` if all experts agree, else a list."""
+    layer = expert_layer_index(source_name)
+    proj = packed_key.removesuffix(".weight").rpartition(".")[2]
+    bits = alloc.bits_for(layer, proj)
+    if bits is None:
+        raise ValueError(f"allocation has no entry for layer {layer} ({source_name})")
+    if len(bits) != int(w.shape[0]):
+        raise ValueError(f"allocation: {len(bits)} experts vs {w.shape[0]} in {packed_key}")
+    if alloc.group_size != decision.group_size or alloc.scale_dtype != policy.scale_dtype:
+        raise ValueError(
+            f"allocation g{alloc.group_size}/{alloc.scale_dtype} != policy "
+            f"g{decision.group_size}/{policy.scale_dtype}"
+        )
+    return bits[0] if len(set(bits)) == 1 else list(bits)
+
+
+def _load_allocation(path: Path | None, out_dir: Path) -> AllocationPlan | None:
+    """Validate ``allocation.json`` and copy it into ``out_dir`` (reproducibility)."""
+    if path is None:
+        return None
+    plan = AllocationPlan.load(path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if path.resolve() != (out_dir / ALLOCATION_FILE).resolve():
+        atomic_copy(path, out_dir / ALLOCATION_FILE)
+    return plan
 
 
 def _gptq_runner(hessian_dir: Path | None, config: GPTQConfig | None) -> GPTQRunner | None:
@@ -146,23 +198,29 @@ def convert_model(
     max_shard_bytes: int = 2 * GIB,
     hessian_dir: Path | None = None,
     gptq_config: GPTQConfig | None = None,
+    allocation_path: Path | None = None,
 ) -> QuantManifest:
     """Quantize every tensor of ``model_dir`` one at a time and write ``out_dir``.
 
     With ``hessian_dir`` the routed experts go through streaming layer-wise GPTQ
-    (``gptq_report.json`` is written next to the manifest); without it the output is
-    identical to P0-1.
+    (``gptq_report.json`` is written next to the manifest); with ``allocation_path``
+    (P0-4 ``allocation.json``) each expert gets its allocated width, mixed projections are
+    written as tiered buckets and the plan is copied to ``out_dir``. Without both the output
+    is identical to P0-1.
     """
     policy = policy or QuantPolicy()
     rotation = rotation or RotationConfig()
     rss_guard = guard if guard is not None else RSSGuard()
     gptq = _gptq_runner(hessian_dir, gptq_config)
+    alloc = _load_allocation(allocation_path, out_dir)
     plan = plan_model(model_dir)
     records: list[TensorQuantRecord] = []
 
     with ShardedSafetensorsWriter(out_dir, max_shard_bytes=max_shard_bytes) as writer:
         for shard in plan.shards:
-            records.extend(_convert_shard(shard, policy, rotation, rss_guard, writer, gptq))
+            records.extend(
+                _convert_shard(shard, policy, rotation, rss_guard, writer, gptq, alloc=alloc)
+            )
 
     if gptq is not None:
         write_report(out_dir, gptq.entries, gptq.config, gptq.hessian_dir, gptq.calib_sha256)
@@ -185,6 +243,8 @@ def _convert_shard(
     rss_guard: RSSGuard,
     writer: ShardedSafetensorsWriter,
     gptq: GPTQRunner | None = None,
+    *,
+    alloc: AllocationPlan | None = None,
 ) -> list[TensorQuantRecord]:
     """Stream one input shard tensor-by-tensor through ``decide`` + ``_convert_tensor``."""
     logger.info("shard %s (%d tensors)", shard.path.name, len(shard.tensors))
@@ -202,7 +262,7 @@ def _convert_shard(
             group_size=decision.group_size,
             note=decision.note,
         )
-        _convert_tensor(info, arr, record, decision, policy, rotation, writer, gptq)
+        _convert_tensor(info, arr, record, decision, policy, rotation, writer, gptq, alloc)
         del arr
         rss_guard.check(f"converted {info.name}")
         records.append(record)
@@ -262,11 +322,14 @@ def _fingerprint(
     rotation: RotationConfig,
     max_shard_bytes: int,
     gptq: GPTQRunner | None = None,
+    allocation_sha256: str | None = None,
 ) -> str:
-    """Resume key. Without GPTQ the blob (and hash) is byte-identical to P0-1 checkpoints."""
+    """Resume key. Without GPTQ / allocation the blob (and hash) is byte-identical to P0-1."""
     blob = f"{policy.model_dump_json()}|{rotation.model_dump_json()}|{max_shard_bytes}"
     if gptq is not None:
         blob += f"|gptq={gptq.config.model_dump_json()}|hessian=1|calib={gptq.calib_sha256}"
+    if allocation_sha256 is not None:
+        blob += f"|allocation={allocation_sha256}"
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -363,6 +426,7 @@ def convert_hf_model(
     download: Downloader = hf_download,
     hessian_dir: Path | None = None,
     gptq_config: GPTQConfig | None = None,
+    allocation_path: Path | None = None,
 ) -> QuantManifest:
     """HF streaming conversion: fetch ONE input shard, convert it, purge it, checkpoint, repeat.
 
@@ -371,6 +435,7 @@ def convert_hf_model(
     overwrites exactly its own files; ``resume`` skips shards whose checkpoint entry still
     matches valid outputs on disk. With ``hessian_dir``, per-shard GPTQ report entries are
     checkpointed in ``gptq_progress.json`` so ``gptq_report.json`` covers resumed shards too.
+    ``allocation_path`` (P0-4) is fingerprinted by its SHA-256, so resume refuses a changed plan.
     """
     policy = policy or QuantPolicy()
     rotation = rotation or RotationConfig()
@@ -386,7 +451,13 @@ def convert_hf_model(
         logger.warning("removed stale temporary file %s", p.name)
     shutil.rmtree(stage, ignore_errors=True)  # a crashed run may have left a whole shard here
 
-    fingerprint = _fingerprint(policy, rotation, max_shard_bytes, gptq)
+    alloc = _load_allocation(allocation_path, out_dir)
+    alloc_sha = (
+        hashlib.sha256(allocation_path.read_bytes()).hexdigest()
+        if allocation_path is not None
+        else None
+    )
+    fingerprint = _fingerprint(policy, rotation, max_shard_bytes, gptq, alloc_sha)
     progress = HFProgress(repo_id=repo_id, revision=revision, fingerprint=fingerprint)
     ckpt = out_dir / PROGRESS_FILE
     if resume and ckpt.exists():
@@ -423,10 +494,10 @@ def convert_hf_model(
             path = download(repo_id, name, revision, stage)
             writer = ShardedSafetensorsWriter(out_dir, max_shard_bytes, prefix=prefix)
             shard = inspect_shard(path)
-            records = (  # no-GPTQ call kept identical to P0-1 (5 positional args)
+            records = (  # no-GPTQ / no-allocation call kept identical to P0-1 (5 positional)
                 _convert_shard(shard, policy, rotation, rss_guard, writer)
-                if gptq is None
-                else _convert_shard(shard, policy, rotation, rss_guard, writer, gptq)
+                if gptq is None and alloc is None
+                else _convert_shard(shard, policy, rotation, rss_guard, writer, gptq, alloc=alloc)
             )
             writer.flush()
             outputs = sorted(set(writer.weight_map.values()))
@@ -483,26 +554,108 @@ def verify_output(out_dir: Path) -> list[str]:
                 problems.append(f"{key}: kept tensor changed shape/dtype")
         if r.action == "quantize":
             problems.extend(_check_quantized(r, headers))
+            problems.extend(_check_tiered(r, headers, out_dir))
 
     orphans = set(headers) - referenced
     problems.extend(f"orphan output tensor {k}" for k in sorted(orphans))
     return problems
 
 
-def _check_quantized(r: TensorQuantRecord, headers: dict[str, tuple[str, TensorInfo]]) -> list[str]:
-    assert r.bits is not None and r.group_size is not None
+_BUCKET_RE = re.compile(r"\.bucket_(\d+)bit\.weight$")
+
+
+def _check_packed(
+    key: str,
+    headers: dict[str, tuple[str, TensorInfo]],
+    allowed_bits: set[int],
+    group_size: int,
+    d_in: int,
+) -> list[str]:
+    """``<stem>.weight`` (U32) + scales + biases consistent with ``d_in`` and some allowed b."""
+    stem = key.removesuffix(".weight")
+    parts = [headers.get(k) for k in (key, f"{stem}.scales", f"{stem}.biases")]
+    if any(p is None for p in parts):
+        return [f"{key}: missing weight/scales/biases"]
+    packed, scales, biases = (p[1] for p in parts if p is not None)
     out: list[str] = []
-    for key in (k for k in r.outputs if k.endswith(".weight") or k == r.source_name):
-        stem = key.removesuffix(".weight")
-        parts = [headers.get(k) for k in (key, f"{stem}.scales", f"{stem}.biases")]
-        if any(p is None for p in parts):
+    if packed.dtype != "U32":
+        out.append(f"{key}: packed dtype {packed.dtype} != U32")
+    if scales.shape != biases.shape or scales.dtype != biases.dtype:
+        out.append(f"{key}: scales {scales.shape} / biases {biases.shape} mismatch")
+    if scales.shape[-1] * group_size != d_in:
+        out.append(f"{key}: input dim {scales.shape[-1] * group_size} != source {d_in}")
+    bits = packed.shape[-1] * 32 // d_in if d_in else 0
+    if (
+        packed.shape[-1] * 32 != d_in * bits
+        or bits not in allowed_bits
+        or packed.shape[:-1] != scales.shape[:-1]
+    ):
+        out.append(f"{key}: packed {packed.shape} inconsistent with scales {scales.shape}")
+    return out
+
+
+def _check_quantized(r: TensorQuantRecord, headers: dict[str, tuple[str, TensorInfo]]) -> list[str]:
+    """Uniform outputs: policy ``bits`` (or any of ``bucket_bits`` under an allocation)."""
+    assert r.bits is not None and r.group_size is not None
+    allowed = {r.bits} if r.bucket_bits is None else set(r.bucket_bits)
+    out: list[str] = []
+    for key in r.outputs:
+        if not (key.endswith(".weight") or key == r.source_name) or ".bucket_" in key:
+            continue
+        if key not in headers:
             continue  # already reported as missing
-        packed, scales, _ = (p[1] for p in parts if p is not None)
-        if packed.dtype != "U32":
-            out.append(f"{key}: packed dtype {packed.dtype} != U32")
-        d_in = scales.shape[-1] * r.group_size
-        if packed.shape[-1] * 32 != d_in * r.bits or packed.shape[:-1] != scales.shape[:-1]:
-            out.append(f"{key}: packed {packed.shape} inconsistent with scales {scales.shape}")
-        if d_in != r.source_shape[-1]:
-            out.append(f"{key}: input dim {d_in} != source {r.source_shape[-1]}")
+        # d_in = source last axis (gate_up_proj [E, 2m, d] -> d for both halves; down -> m)
+        out.extend(_check_packed(key, headers, allowed, r.group_size, r.source_shape[-1]))
+    return out
+
+
+def _read_index(out_dir: Path, headers: dict[str, tuple[str, TensorInfo]], key: str) -> np.ndarray:
+    with safe_open(str(out_dir / headers[key][0]), framework="numpy") as f:
+        return np.asarray(f.get_tensor(key))
+
+
+def _check_tiered(
+    r: TensorQuantRecord, headers: dict[str, tuple[str, TensorInfo]], out_dir: Path
+) -> list[str]:
+    """Tiered stems: U32 ``bucket_id`` / ``local_idx`` forming a bijection onto the buckets,
+    ascending bucket widths, per-bucket packing, and ``sum(E_b) == E``."""
+    assert r.group_size is not None
+    out: list[str] = []
+    stems = [k.removesuffix(".bucket_id") for k in r.outputs if k.endswith(".bucket_id")]
+    if stems and r.bucket_bits is None:
+        out.append(f"{r.source_name}: tiered outputs without bucket_bits")
+    allowed = set(r.bucket_bits or [])
+    n_exp = r.source_shape[0]
+    for stem in stems:
+        idx_keys = (f"{stem}.bucket_id", f"{stem}.local_idx")
+        if any(k not in headers for k in idx_keys):
+            continue  # already reported as missing
+        for k in idx_keys:
+            t = headers[k][1]
+            if t.dtype != "U32" or list(t.shape) != [n_exp]:
+                out.append(f"{k}: expected U32 [{n_exp}], got {t.dtype} {list(t.shape)}")
+        buckets = sorted(
+            int(m.group(1))
+            for k in r.outputs
+            if k.startswith(f"{stem}.bucket_") and (m := _BUCKET_RE.search(k))
+        )
+        bad: list[str] = []
+        if len(buckets) < 2:
+            bad.append(f"{stem}: tiered projection needs >= 2 buckets, got {buckets}")
+        sizes: list[int] = []
+        for b in buckets:
+            key = f"{stem}.bucket_{b}bit.weight"
+            bad.extend(_check_packed(key, headers, {b} & allowed, r.group_size, r.source_shape[-1]))
+            sizes.append(int(headers[key][1].shape[0]) if key in headers else -1)
+        if sum(sizes) != n_exp:
+            bad.append(f"{stem}: bucket sizes {sizes} do not sum to {n_exp}")
+        if not bad:  # value-level bijection e <-> (bucket_id[e], local_idx[e])
+            bid, lid = (_read_index(out_dir, headers, k).astype(np.int64) for k in idx_keys)
+            if np.any(bid >= len(buckets)):
+                bad.append(f"{stem}: bucket_id out of range")
+            for slot, size in enumerate(sizes):
+                members = np.flatnonzero(bid == slot)  # ascending expert order
+                if not np.array_equal(lid[members], np.arange(size)):
+                    bad.append(f"{stem}: bucket {buckets[slot]}bit local_idx is not 0..{size - 1}")
+        out.extend(bad)
     return out

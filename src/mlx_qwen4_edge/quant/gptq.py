@@ -25,7 +25,7 @@ Pure NumPy FP64 on CT 109 + MLX-exact ``uint32`` affine packing.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -425,6 +425,37 @@ def gptq_quantize(
     )
 
 
+def gptq_expert_codes(
+    w: mx.array,
+    context_for: Callable[[int], HessianContext],
+    *,
+    bits: int | Sequence[int],
+    group_size: int,
+    scale_dtype: ScaleDType = "bfloat16",
+) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray]], list[GPTQStats]]:
+    """Expert-by-expert GPTQ of stacked ``[E, d_out, d_in]`` -> packed per-expert codes.
+
+    ``bits`` is one width for all experts or one per expert (P0-4 mixed-bit); the Cholesky
+    factor depends only on ``H``, so a shared context serves every bit width. Only one
+    expert's FP64 working copy exists at a time; outputs are packed immediately.
+    """
+    n = int(w.shape[0])
+    per_expert = [bits] * n if isinstance(bits, int) else [int(b) for b in bits]
+    if len(per_expert) != n:
+        raise ValueError(f"{len(per_expert)} bit widths for {n} experts")
+    codes: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    all_stats: list[GPTQStats] = []
+    for e in range(n):
+        we = np.asarray(w[e].astype(mx.float32), dtype=np.float64)
+        res = gptq_quantize(
+            we, context_for(e), bits=per_expert[e], group_size=group_size, scale_dtype=scale_dtype
+        )
+        codes.append((res.codes.pack(), res.codes.scales, res.codes.biases))
+        all_stats.append(res.stats)
+        del we, res
+    return codes, all_stats
+
+
 def quantize_experts_gptq(
     w: mx.array,
     context_for: Callable[[int], HessianContext],
@@ -433,31 +464,18 @@ def quantize_experts_gptq(
     group_size: int,
     scale_dtype: ScaleDType = "bfloat16",
 ) -> tuple[QuantizedTensor, list[GPTQStats]]:
-    """Expert-by-expert GPTQ of stacked ``[E, d_out, d_in]`` -> MLX ``QuantizedTensor``.
-
-    Only one expert's FP64 working copy exists at a time; outputs are packed immediately.
-    """
-    packed: list[np.ndarray] = []
-    scales: list[np.ndarray] = []
-    biases: list[np.ndarray] = []
-    all_stats: list[GPTQStats] = []
-    for e in range(int(w.shape[0])):
-        we = np.asarray(w[e].astype(mx.float32), dtype=np.float64)
-        res = gptq_quantize(
-            we, context_for(e), bits=bits, group_size=group_size, scale_dtype=scale_dtype
-        )
-        packed.append(res.codes.pack())
-        scales.append(res.codes.scales)
-        biases.append(res.codes.biases)
-        all_stats.append(res.stats)
-        del we, res
+    """Uniform-bit ``gptq_expert_codes`` stacked into one MLX ``QuantizedTensor``."""
+    codes, all_stats = gptq_expert_codes(
+        w, context_for, bits=bits, group_size=group_size, scale_dtype=scale_dtype
+    )
     sd = SCALE_DTYPES[scale_dtype]
     qt = QuantizedTensor(
-        mx.array(np.stack(packed)),
-        mx.array(np.stack(scales)).astype(sd),
-        mx.array(np.stack(biases)).astype(sd),
+        mx.array(np.stack([c[0] for c in codes])),
+        mx.array(np.stack([c[1] for c in codes])).astype(sd),
+        mx.array(np.stack([c[2] for c in codes])).astype(sd),
         bits,
         group_size,
     )
+    del codes
     mx.eval(qt.weight, qt.scales, qt.biases)
     return qt, all_stats

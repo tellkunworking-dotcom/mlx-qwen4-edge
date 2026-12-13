@@ -1,4 +1,5 @@
-"""Mac inference runtime (P0-1): rotated MoE wrapper, standard SDPA, wired-memory helper."""
+"""Mac inference runtime: rotated MoE wrapper (P0-1), zero-sync tiered mixed-bit experts
+(P0-4), standard SDPA, wired-memory helper."""
 
 from mlx_qwen4_edge.runtime.attention import sdpa
 from mlx_qwen4_edge.runtime.memory import wired_memory_limit
@@ -10,6 +11,7 @@ from mlx_qwen4_edge.runtime.qwen4_loader import (
     load_qwen4_model,
     load_qwen4_tokenizer,
     patch_rotated_moe,
+    patch_tiered_moe,
     quantize_like_weights,
     remap_expert_keys,
     resolve_tokenizer_dir,
@@ -19,11 +21,20 @@ from mlx_qwen4_edge.runtime.rotated_moe import (
     RotatedSwitchLinear,
     load_quantized_weights,
 )
+from mlx_qwen4_edge.runtime.tiered_moe import (
+    QuantizedBucketLinear,
+    TieredBucketSwitchLinear,
+    tiered_from_weights,
+)
 
 __all__ = [
+    "QuantizedBucketLinear",
     "RotatedMoEBlock",
     "RotatedSwitchGLU",
     "RotatedSwitchLinear",
+    "TieredBucketSwitchLinear",
+    "tiered_from_weights",
+    "patch_tiered_moe",
     "build_rotated_switch_glu",
     "infer_quant_config",
     "list_weight_files",

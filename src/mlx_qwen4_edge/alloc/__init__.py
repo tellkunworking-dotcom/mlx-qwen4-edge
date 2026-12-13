@@ -1,0 +1,43 @@
+"""P0-4 MoE activity x error auto mixed-bit (2/3/4-bit) allocation (math-foundations §4)."""
+
+from mlx_qwen4_edge.alloc.mckp import (
+    ALLOCATION_FILE,
+    CANDIDATE_BITS,
+    PROJS,
+    ActivityStats,
+    AllocationPlan,
+    AllocationSummary,
+    BucketMapping,
+    SolveResult,
+    bit_scale,
+    build_bucket_mapping,
+    load_activity,
+    load_gptq_errors,
+    loss_weights,
+    matrix_bytes,
+    moe_budget_from_total,
+    qwen4_dims,
+    solve_allocation,
+    table_bytes,
+)
+
+__all__ = [
+    "ALLOCATION_FILE",
+    "CANDIDATE_BITS",
+    "PROJS",
+    "ActivityStats",
+    "AllocationPlan",
+    "AllocationSummary",
+    "BucketMapping",
+    "SolveResult",
+    "bit_scale",
+    "build_bucket_mapping",
+    "load_activity",
+    "load_gptq_errors",
+    "loss_weights",
+    "matrix_bytes",
+    "moe_budget_from_total",
+    "qwen4_dims",
+    "solve_allocation",
+    "table_bytes",
+]
