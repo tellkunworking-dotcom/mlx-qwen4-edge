@@ -59,7 +59,10 @@ def _quant_settings(args: argparse.Namespace) -> tuple[QuantPolicy, RotationConf
         policy = QuantPolicy.model_validate_json(Path(args.policy).read_text())
     else:
         policy = QuantPolicy.p0_1_default(
-            group_size=args.group_size, include_vision=args.include_vision
+            group_size=args.group_size,
+            include_vision=args.include_vision,
+            ple_bits=args.ple_bits,
+            ple_group_size=args.ple_group_size,
         )
     rotation = RotationConfig(
         hidden_size=args.hidden_size, moe_intermediate_size=args.moe_intermediate_size
@@ -101,6 +104,7 @@ def _cmd_quantize(args: argparse.Namespace) -> int:
         max_shard_bytes=int(args.max_shard_gib * GIB),
         hessian_dir=args.hessian_dir,
         gptq_config=_gptq_config(args),
+        allocation_path=args.allocation,
     )
     return _report(manifest, args.out_dir)
 
@@ -120,6 +124,7 @@ def _cmd_quantize_hf(args: argparse.Namespace) -> int:
         resume=args.resume,
         hessian_dir=args.hessian_dir,
         gptq_config=_gptq_config(args),
+        allocation_path=args.allocation,
     )
     return _report(manifest, args.out_dir)
 
@@ -236,6 +241,15 @@ def _add_quant_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--policy", help="QuantPolicy JSON (overrides --group-size/--include-vision)")
     p.add_argument("--group-size", type=int, default=64)
     p.add_argument("--include-vision", action="store_true")
+    p.add_argument("--ple-bits", type=int, choices=(2, 3, 4), default=3, help="PLE table bits")
+    p.add_argument(
+        "--ple-group-size", type=int, default=None, help="PLE group size (default: --group-size)"
+    )
+    p.add_argument(
+        "--allocation",
+        type=Path,
+        help="P0-4 allocation.json -> per-expert 2/3/4-bit tiered routed experts",
+    )
     p.add_argument("--hidden-size", type=int, default=2048)
     p.add_argument("--moe-intermediate-size", type=int, default=512)
     p.add_argument("--rss-warn-gib", type=float, default=12.0)

@@ -26,7 +26,7 @@ from mlx_qwen4_edge.alloc import (
     solve_allocation,
     table_bytes,
 )
-from mlx_qwen4_edge.alloc.mckp import GIB, QWEN4_PLE_PARAMS
+from mlx_qwen4_edge.alloc.mckp import GIB, QWEN4_PLE_PARAMS, tiered_index_bytes
 from mlx_qwen4_edge.cli import main
 
 TOY_DIMS = {"gate_proj": (32, 64), "up_proj": (32, 64), "down_proj": (64, 32)}
@@ -159,10 +159,14 @@ def test_greedy_is_exact_optimum_and_obeys_budget(seed: int, frac: float, penalt
     budget = lo + units * _step() + int(frac * (_step() - 1))  # include non-step slack
     plan = _solve(act, errors, budget, bit2_penalty=penalty)
     assert plan.moe_allocated_bytes <= plan.moe_budget_bytes == budget
-    used_units = int((_bits(plan) - 2).sum())
-    assert plan.moe_allocated_bytes == lo + used_units * _step()
+    bits = _bits(plan)
+    used_units = int((bits - 2).sum())
+    n_tiered = int((bits.min(-1) != bits.max(-1)).sum())
+    assert plan.moe_allocated_bytes == lo + used_units * _step() + n_tiered * tiered_index_bytes(6)
+    # Upgrades spend the budget minus the worst-case tiered index reserve (3 projections).
+    units_avail = max(0, (budget - 3 * tiered_index_bytes(6) - lo) // _step())
     w = loss_weights(act, errors)
-    want = _dp_optimum(w, units, penalty)
+    want = _dp_optimum(w, units_avail, penalty)
     assert plan.summary.expected_loss == pytest.approx(want, rel=1e-9, abs=1e-15)
 
 
@@ -181,7 +185,7 @@ def test_budget_and_monotonicity_property(seed: int, frac: float) -> None:
         wf, bf = w[:, p].ravel(), bits[:, p].ravel()
         order = np.lexsort((bf, wf))  # by weight, ties by bits -> bits must be non-decreasing
         assert np.all(np.diff(bf[order]) >= 0)
-    if frac >= 1.0:  # generous: every useful item at 4-bit, zero-weight items stay at 2-bit
+    if frac >= 1.1:  # generous (> index reserve): useful items 4-bit, zero-weight stay 2-bit
         assert np.all(bits[w > 0] == 4) and np.all(bits[w == 0] == 2)
 
 
@@ -228,7 +232,7 @@ def test_min_hot_bits_floor_and_summary() -> None:
     plan = _solve(act, errors, lo + 2 * _step())
     hot = int(np.argmax(act.activity()))
     assert plan.summary.top1pct_hot_count == 2  # ceil(1% of 128)
-    floored = _solve(act, errors, lo + 20 * _step(), min_hot_bits=4)
+    floored = _solve(act, errors, lo + 40 * _step(), min_hot_bits=4)
     hl, he = divmod(hot, 64)
     assert all(floored.layers[str(hl)][p][he] == 4 for p in PROJS)
     assert floored.summary.top1pct_hot_min_bits == 4
@@ -257,7 +261,8 @@ def test_qwen4_scale_solve_is_fast() -> None:
     s = res.plan.summary
     assert s.total.bits_2 + s.total.bits_3 + s.total.bits_4 == 30_720
     assert res.plan.moe_allocated_bytes <= budget
-    assert budget - res.plan.moe_allocated_bytes < 131_072  # uniform step: budget filled
+    # uniform step: filled up to one step + the (partly unused) 120 x 2 KiB tiered index reserve
+    assert budget - res.plan.moe_allocated_bytes < 131_072 + 120 * tiered_index_bytes(256)
     assert s.loss_delta_vs_uniform3 < 0  # 12.32 GiB < 13.125 GiB uniform-3 yet lower loss
 
 

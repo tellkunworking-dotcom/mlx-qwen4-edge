@@ -20,6 +20,9 @@ so a ``3->4`` step is never popped before its ``2->3`` step. When every upgrade 
 the same number of bytes (Qwen4: +131,072 B per bit for gate/up/down alike) this greedy is
 the EXACT optimum of the multiple-choice knapsack (it takes the k largest marginal gains
 among a set closed under prerequisites); with heterogeneous costs it is the classic greedy.
+Upgrades spend ``budget - L * 3 * 8E`` (worst-case ``bucket_id`` / ``local_idx`` bytes of
+tiered projections), so the exported routed-expert bytes never exceed the budget; the
+optimum is exact w.r.t. that reserved budget.
 """
 
 from __future__ import annotations
@@ -72,6 +75,17 @@ def table_bytes(params: int, d_in: int, bits: int, group_size: int, scale_dtype:
     if params % d_in:
         raise ValueError(f"params={params} not a multiple of d_in={d_in}")
     return matrix_bytes(params // d_in, d_in, bits, group_size, scale_dtype)
+
+
+def tiered_index_bytes(num_experts: int) -> int:
+    """``bucket_id`` + ``local_idx`` (uint32 ``[E]`` each) of ONE tiered projection."""
+    return 2 * 4 * num_experts
+
+
+def _index_bytes(bits: np.ndarray) -> int:
+    """Index bytes for every ``(layer, proj)`` row of ``bits [L, P, E]`` with >= 2 widths."""
+    mixed = bits.min(axis=-1) != bits.max(axis=-1)
+    return int(mixed.sum()) * tiered_index_bytes(int(bits.shape[-1]))
 
 
 def bit_scale(bits: int, bit2_penalty: float = 1.0) -> float:
@@ -348,10 +362,16 @@ def solve_allocation(
     for pi, p in enumerate(PROJS):
         for b in CANDIDATE_BITS:
             used += int((bits[:, pi, :] == b).sum()) * cost[p][b]
-    if used > moe_budget_bytes:
+    start_total = used + _index_bytes(bits)
+    if start_total > moe_budget_bytes:
         raise ValueError(
-            f"infeasible budget: minimum {used} B ({used / GIB:.3f} GiB) > {moe_budget_bytes} B"
+            f"infeasible budget: minimum {start_total} B ({start_total / GIB:.3f} GiB) "
+            f"> {moe_budget_bytes} B"
         )
+    # Upgrades may turn any projection tiered (+ bucket_id/local_idx), so they only spend the
+    # budget left after reserving the worst-case index bytes: the final on-disk routed-expert
+    # bytes then never exceed moe_budget_bytes (Qwen4: 120 x 2 KiB = 240 KiB reserve).
+    upgrade_budget = moe_budget_bytes - n_layers * n_proj * tiered_index_bytes(n_exp)
 
     # Max-heap of next upgrade per item: key (-gain/byte, layer, proj, expert) -> deterministic.
     def next_step(li: int, pi: int, e: int) -> _Step | None:
@@ -375,12 +395,13 @@ def solve_allocation(
         _, li, pi, e = heapq.heappop(heap)
         b = int(bits[li, pi, e])
         delta = cost[PROJS[pi]][b + 1] - cost[PROJS[pi]][b]
-        if used + delta > moe_budget_bytes:
+        if used + delta > upgrade_budget:
             continue  # heterogeneous costs: a cheaper later step may still fit
         bits[li, pi, e] = b + 1
         used += delta
         if (s := next_step(li, pi, e)) is not None:
             heapq.heappush(heap, s)
+    used += _index_bytes(bits)  # actual tiered index tensors of mixed projections
 
     uniform3 = sum(n_layers * n_exp * cost[p][3] for p in PROJS)
     summary = _summary(bits, w, act, scales, uniform3)

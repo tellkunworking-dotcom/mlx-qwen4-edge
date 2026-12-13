@@ -132,12 +132,23 @@ def _q(bits: int, group_size: int, rotate: bool = False) -> CategoryRule:
     return CategoryRule(action="quantize", bits=bits, group_size=group_size, rotate=rotate)
 
 
-def p0_1_rules(*, group_size: int = 64, include_vision: bool = False) -> dict[str, CategoryRule]:
-    """Default P0-1 rule table (Plan 001 §1, ADR-002 §4)."""
+def p0_1_rules(
+    *,
+    group_size: int = 64,
+    include_vision: bool = False,
+    ple_bits: int = 3,
+    ple_group_size: int | None = None,
+) -> dict[str, CategoryRule]:
+    """Default P0-1 rule table (Plan 001 §1, ADR-002 §4).
+
+    ``ple_bits`` / ``ple_group_size`` (P0-4 PLE comparison, e.g. 2-bit / g128) default to
+    3-bit / ``group_size``, i.e. exactly the P0-1 table.
+    """
     keep = CategoryRule(action="keep")
+    ple_g = group_size if ple_group_size is None else ple_group_size
     rules: dict[str, CategoryRule] = {
         TensorCategory.MOE_ROUTED_EXPERTS: _q(3, group_size, rotate=True),
-        TensorCategory.PLE_TABLE: _q(3, group_size),  # P0-1: unrotated (ADR-002 §4)
+        TensorCategory.PLE_TABLE: _q(ple_bits, ple_g),  # unrotated (ADR-002 §4)
         TensorCategory.MOE_ROUTER: keep,
         TensorCategory.MTP: _q(8, group_size),
         TensorCategory.VISION: _q(8, group_size) if include_vision else CategoryRule(action="skip"),
@@ -157,8 +168,20 @@ class QuantPolicy(BaseModel):
     scale_dtype: ScaleDType = "bfloat16"
 
     @classmethod
-    def p0_1_default(cls, *, group_size: int = 64, include_vision: bool = False) -> QuantPolicy:
-        rules = p0_1_rules(group_size=group_size, include_vision=include_vision)
+    def p0_1_default(
+        cls,
+        *,
+        group_size: int = 64,
+        include_vision: bool = False,
+        ple_bits: int = 3,
+        ple_group_size: int | None = None,
+    ) -> QuantPolicy:
+        rules = p0_1_rules(
+            group_size=group_size,
+            include_vision=include_vision,
+            ple_bits=ple_bits,
+            ple_group_size=ple_group_size,
+        )
         return cls(rules={TensorCategory(k): v for k, v in rules.items()})
 
     @model_validator(mode="after")
@@ -209,6 +232,9 @@ class TensorQuantRecord(BaseModel):
     rotation: RotationKind = "none"
     outputs: dict[str, str] = Field(default_factory=dict)  # output key -> output shard file
     note: str | None = None
+    # P0-4: distinct bit widths actually emitted when an allocation.json drove this record
+    # (tiered buckets and/or uniform outputs at a non-policy width); None = policy ``bits``.
+    bucket_bits: list[int] | None = None
 
 
 class QuantManifest(BaseModel):
