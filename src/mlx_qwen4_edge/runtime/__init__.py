@@ -1,7 +1,13 @@
 """Mac inference runtime: rotated MoE wrapper (P0-1), zero-sync tiered mixed-bit experts
-(P0-4), standard SDPA, wired-memory helper."""
+(P0-4), fused mixed-bit Metal Decode kernel (P2-1), standard SDPA, wired-memory helper."""
 
 from mlx_qwen4_edge.runtime.attention import sdpa
+from mlx_qwen4_edge.runtime.fused_tiered_moe import (
+    FUSED_34B_SOURCE,
+    FUSED_234B_SOURCE,
+    can_use_fused_metal,
+    fused_tiered_gather_qmv,
+)
 from mlx_qwen4_edge.runtime.memory import wired_memory_limit
 from mlx_qwen4_edge.runtime.qwen4_loader import (
     RotatedSwitchGLU,
@@ -28,6 +34,10 @@ from mlx_qwen4_edge.runtime.tiered_moe import (
 )
 
 __all__ = [
+    "FUSED_234B_SOURCE",
+    "FUSED_34B_SOURCE",
+    "can_use_fused_metal",
+    "fused_tiered_gather_qmv",
     "QuantizedBucketLinear",
     "RotatedMoEBlock",
     "RotatedSwitchGLU",
