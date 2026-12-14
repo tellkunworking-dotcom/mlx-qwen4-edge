@@ -142,10 +142,13 @@ def quantize_like_weights(model: nn.Module, weights: Mapping[str, mx.array]) -> 
     return dict(sorted(counts.items()))
 
 
-def patch_tiered_moe(model: nn.Module, weights: Mapping[str, mx.array]) -> dict[str, int]:
+def patch_tiered_moe(
+    model: nn.Module, weights: Mapping[str, mx.array], *, fused_metal: bool = True
+) -> dict[str, int]:
     """Swap every projection that has ``<path>.bucket_id`` in ``weights`` for a
     ``TieredBucketSwitchLinear`` (bits / group size / bucket sizes inferred from the bucket
     tensors, ``d_in`` from the module being replaced). Uniform projections are untouched.
+    ``fused_metal`` enables the P2-1 fused Metal Decode kernel (auto-fallback elsewhere).
 
     Returns counts per ``"<b1>+<b2>..bit/g<g>"`` (``tiered_module_counts``).
     """
@@ -167,7 +170,9 @@ def patch_tiered_moe(model: nn.Module, weights: Mapping[str, mx.array]) -> dict[
         specs, n, d_out, sd = tiered_specs_from_weights(stem, input_dims, weights)
         if tuple(weight.shape[:-1]) != (n, d_out):
             raise ValueError(f"{stem}: module shape {tuple(weight.shape)} vs tiered [{n}, {d_out}]")
-        parent[attr] = TieredBucketSwitchLinear(input_dims, d_out, n, specs, sd)
+        parent[attr] = TieredBucketSwitchLinear(
+            input_dims, d_out, n, specs, sd, use_fused_metal=fused_metal
+        )
         groups = sorted({g for _, g in specs.values()})
         tag = "+".join(str(b) for b in sorted(specs)) + "bit/g" + "+".join(map(str, groups))
         counts[tag] = counts.get(tag, 0) + 1
@@ -250,12 +255,18 @@ def build_rotated_switch_glu(base_switch_glu: nn.Module) -> RotatedSwitchGLU:
 
 
 def load_qwen4_model(
-    model_path: Path, *, rotated: bool = False, require_metal: bool = True
+    model_path: Path,
+    *,
+    rotated: bool = False,
+    require_metal: bool = True,
+    fused_metal: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     """Load a quantized Qwen4 checkpoint into ``qwen4_exp.Model`` (``strict=True``).
 
     ``rotated=True`` swaps every layer's ``mlp.switch_mlp`` for ``RotatedSwitchGLU``
     (required for WHT-converted checkpoints such as E1; never for B0).
+    ``fused_metal=False`` disables the P2-1 fused mixed-bit Decode kernel (A/B baseline);
+    it only affects tiered checkpoints (E3b): uniform B0 / E1 / E2 are unchanged.
     """
     if require_metal and not mx.metal.is_available():
         raise RuntimeError("load_qwen4_model is Mac-only (Metal unavailable; CT 109 guard)")
@@ -276,7 +287,8 @@ def load_qwen4_model(
     weights = remap_expert_keys(weights)
     if hasattr(model, "sanitize"):
         weights = model.sanitize(weights)
-    tiered_counts = patch_tiered_moe(model, weights)  # P0-4 mixed-bit (no-op for E1/E2/B0)
+    # P0-4 mixed-bit (no-op for E1/E2/B0); P2-1 fused Metal Decode toggle
+    tiered_counts = patch_tiered_moe(model, weights, fused_metal=fused_metal)
     quant_counts = quantize_like_weights(model, weights)
     model.load_weights(list(weights.items()), strict=True)
     del weights
@@ -295,6 +307,7 @@ def load_qwen4_model(
     meta: dict[str, Any] = {
         "load_sec": round(time.perf_counter() - t0, 3),
         "rotated": rotated,
+        "fused_metal": fused_metal,
         "patched_moe_layers": patched,
         "quant_module_counts": quant_counts,
         "tiered_module_counts": tiered_counts,

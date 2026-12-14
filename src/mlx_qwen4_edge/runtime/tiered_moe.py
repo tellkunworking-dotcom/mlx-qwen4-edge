@@ -14,6 +14,10 @@ Both mlx-lm ``SwitchGLU`` call shapes are supported:
 * prefill ``sorted_indices=True``:  ``x [N*k, 1, d_in]``, ``indices [N*k]`` (sorted by
   global expert id). Masking breaks the order of local ids, so each bucket re-sorts with
   ``argsort`` on device and un-permutes its output.
+
+P2-1: on a Metal GPU, Decode calls (``sorted_indices=False``, ``T == 1``) of ``{3,4}`` /
+``{2,3,4}``-bit / g64 modules dispatch ONE fused ``mx.fast.metal_kernel`` instead
+(``fused_tiered_moe``); every other case (Prefill, CPU stream, CT 109) runs the path below.
 """
 
 from __future__ import annotations
@@ -22,6 +26,8 @@ from collections.abc import Mapping
 
 import mlx.core as mx
 import mlx.nn as nn
+
+from mlx_qwen4_edge.runtime.fused_tiered_moe import can_use_fused_metal, fused_tiered_gather_qmv
 
 
 def bucket_name(bits: int) -> str:
@@ -75,8 +81,13 @@ class TieredBucketSwitchLinear(nn.Module):
         num_experts: int,
         bucket_specs: Mapping[int, tuple[int, int]],
         scale_dtype: mx.Dtype = mx.bfloat16,
+        *,
+        use_fused_metal: bool = True,
     ) -> None:
-        """``bucket_specs``: ``bits -> (count_e, group_size)``; empty buckets are dropped."""
+        """``bucket_specs``: ``bits -> (count_e, group_size)``; empty buckets are dropped.
+
+        ``use_fused_metal=False`` pins the pure-MLX path even for Metal Decode (A/B parity).
+        """
         super().__init__()
         active = tuple(sorted(b for b, (count, _) in bucket_specs.items() if count > 0))
         if not active:
@@ -88,6 +99,7 @@ class TieredBucketSwitchLinear(nn.Module):
         self.output_dims = output_dims
         self.num_experts = num_experts
         self._active_bits = active
+        self.use_fused_metal = use_fused_metal
         for b in active:
             count, group_size = bucket_specs[b]
             setattr(
@@ -115,6 +127,9 @@ class TieredBucketSwitchLinear(nn.Module):
 
     def __call__(self, x: mx.array, indices: mx.array, sorted_indices: bool = False) -> mx.array:
         # HARD GUARDRAIL: no host reads of array values in here (see module docstring).
+        # The fused predicate reads static shapes / dtypes / device only (Gate 1 Guard 1).
+        if self.use_fused_metal and can_use_fused_metal(self, x, indices, sorted_indices):
+            return fused_tiered_gather_qmv(self, x, indices)
         if len(self._active_bits) == 1:
             bucket = self._bucket(self._active_bits[0])
             return bucket(x, self.local_idx[indices], sorted_indices=sorted_indices)
@@ -172,11 +187,17 @@ def tiered_specs_from_weights(
 
 
 def tiered_from_weights(
-    stem: str, input_dims: int, weights: Mapping[str, mx.array]
+    stem: str,
+    input_dims: int,
+    weights: Mapping[str, mx.array],
+    *,
+    use_fused_metal: bool = True,
 ) -> TieredBucketSwitchLinear:
     """Build AND fill a ``TieredBucketSwitchLinear`` from converted tensors (CT 109 / tests)."""
     specs, n, d_out, sd = tiered_specs_from_weights(stem, input_dims, weights)
-    module = TieredBucketSwitchLinear(input_dims, d_out, n, specs, sd)
+    module = TieredBucketSwitchLinear(
+        input_dims, d_out, n, specs, sd, use_fused_metal=use_fused_metal
+    )
     prefix = f"{stem}."
     items = [(k[len(prefix) :], v) for k, v in weights.items() if k.startswith(prefix)]
     module.load_weights(items, strict=True)

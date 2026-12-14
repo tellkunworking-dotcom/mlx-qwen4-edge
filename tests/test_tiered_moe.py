@@ -190,10 +190,21 @@ def test_tiered_call_source_has_no_host_reads() -> None:
         if isinstance(node, ast.Name):
             assert node.id not in ("np", "numpy"), "NumPy inside __call__"
         if isinstance(node, ast.If):  # only static (Python-side) branching is allowed
-            names = {n.id for n in ast.walk(node.test) if isinstance(n, ast.Name)}
-            attrs = {n.attr for n in ast.walk(node.test) if isinstance(n, ast.Attribute)}
+            # P2-1: ``can_use_fused_metal(...)`` reads shapes / dtypes / device only; its own
+            # body is AST-guarded in tests/test_fused_tiered_moe.py, so skip that subtree.
+            sub = [
+                n
+                for part in (node.test.values if isinstance(node.test, ast.BoolOp) else [node.test])
+                if not (
+                    isinstance(part, ast.Call)
+                    and getattr(part.func, "id", "") == "can_use_fused_metal"
+                )
+                for n in ast.walk(part)
+            ]
+            names = {n.id for n in sub if isinstance(n, ast.Name)}
+            attrs = {n.attr for n in sub if isinstance(n, ast.Attribute)}
             assert names <= {"sorted_indices", "len", "self"}, names
-            assert attrs <= {"_active_bits"}, attrs
+            assert attrs <= {"_active_bits", "use_fused_metal"}, attrs
 
 
 def test_tiered_module_structure_and_validation() -> None:
