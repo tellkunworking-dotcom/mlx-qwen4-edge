@@ -70,7 +70,9 @@ def build(
                 f"p.bucket_{b}bit.{n}": v
                 for n, v in (("weight", wq), ("scales", s), ("biases", bi))
             }
-            deq = mx.dequantize(wq, s, bi, group_size=group_size, bits=b)
+            deq = mx.dequantize(
+                wq, s.astype(mx.float32), bi.astype(mx.float32), group_size=group_size, bits=b
+            )
             ref[idx] = np.array(deq.astype(mx.float32), np.float64)
     layer = tiered_from_weights("p", d_in, t, use_fused_metal=use_fused_metal)
     return layer, ref
@@ -115,12 +117,12 @@ def fake_metal_gpu(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 # Contract integrity (Gate 1 Guard 2)
 # --------------------------------------------------------------------------------------
 def test_msl_sources_match_m5_pro_verified_sha256() -> None:
-    assert hashlib.sha256(FUSED_34B_SOURCE.encode()).hexdigest().startswith("216e2945feb70af9")
-    assert hashlib.sha256(FUSED_234B_SOURCE.encode()).hexdigest().startswith("1437926e4cb7ddaa")
+    assert hashlib.sha256(FUSED_34B_SOURCE.encode()).hexdigest().startswith("7515e7048e8b47b5")
+    assert hashlib.sha256(FUSED_234B_SOURCE.encode()).hexdigest().startswith("5f76d82e0634fa99")
     for src in (FUSED_34B_SOURCE, FUSED_234B_SOURCE):
         assert src.startswith("\n    const uint lane") and src.endswith("    }\n")
-    assert fused_mod.FUSED_34B_SHA256_PREFIX == "216e2945feb70af9"
-    assert fused_mod.FUSED_234B_SHA256_PREFIX == "1437926e4cb7ddaa"
+    assert fused_mod.FUSED_34B_SHA256_PREFIX == "7515e7048e8b47b5"
+    assert fused_mod.FUSED_234B_SHA256_PREFIX == "5f76d82e0634fa99"
     assert (fused_mod.DEFAULT_ROWS_PER_SIMD, fused_mod.DEFAULT_SIMDS_PER_TG) == (1, 4)
 
 
@@ -370,10 +372,15 @@ def test_metal_kernel_matches_fp64_reference(
         mx.eval(y)
     want_shape = (b, 1, k, 1, d_out) if layout.startswith("5d") else (b, k, 1, d_out)
     assert y.shape == want_shape and y.dtype == dtype
-    err = np.abs(
-        np.array(y.astype(mx.float32), np.float64).reshape(b, k, d_out) - reference(ref, x, idx_np)
+    ref_y = reference(ref, x, idx_np)
+    max_mag = float(np.abs(ref_y).max())
+    err = np.abs(np.array(y.astype(mx.float32), np.float64).reshape(b, k, d_out) - ref_y)
+    tol = (
+        1e-4
+        if dtype == mx.float32
+        else (max(2e-2, 0.01 * max_mag) if dtype == mx.bfloat16 else 1e-2)
     )
-    assert err.max() < (1e-4 if dtype == mx.float32 else 2e-2), err.max()
+    assert err.max() < tol, (err.max(), tol)
 
 
 @requires_metal

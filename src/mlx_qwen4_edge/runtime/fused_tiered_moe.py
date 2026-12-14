@@ -33,8 +33,8 @@ DEFAULT_ROWS_PER_SIMD = 1
 DEFAULT_SIMDS_PER_TG = 4
 SIMD_WIDTH = 32
 FUSED_GROUP_SIZE = 64
-FUSED_34B_SHA256_PREFIX = "216e2945feb70af9"
-FUSED_234B_SHA256_PREFIX = "1437926e4cb7ddaa"
+FUSED_34B_SHA256_PREFIX = "7515e7048e8b47b5"
+FUSED_234B_SHA256_PREFIX = "5f76d82e0634fa99"
 FUSED_ACTIVE_BITS = ((3, 4), (2, 3, 4))
 FUSED_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
 
@@ -55,7 +55,7 @@ FUSED_34B_SOURCE = r"""
     const uint lid = local_idx[g_expert];
 
     const uint x_slot = (X_K == 1) ? 0u : e_slot;
-    const device T* x_ptr = x + (size_t)(b_idx * X_K + x_slot) * D_IN;
+    const size_t x_base = (size_t)(b_idx * X_K + x_slot) * D_IN;
 
     constexpr uint N_GROUPS = D_IN / 64;
     const uint g_local = lane >> 3; // 0..3
@@ -65,32 +65,37 @@ FUSED_34B_SOURCE = r"""
     for (uint ri = 0; ri < R; ++ri) acc[ri] = 0.0f;
 
     if (bid == 0u) {
-        // 3-bit affine: 24 bytes per 64-elem group, 3 bytes per 8 elems (LSB-first)
-        constexpr uint ROW_BYTES = (D_IN * 3) / 8;
-        const device uchar* w_exp = ((const device uchar*)w3) + (size_t)lid * D_OUT * ROW_BYTES;
-        const device ST* s_exp = s3 + (size_t)lid * D_OUT * N_GROUPS;
-        const device ST* b_exp = b3 + (size_t)lid * D_OUT * N_GROUPS;
+        // 3-bit affine: 6 uint32 per 64-elem group (3 uint32 per 32 elems, LSB-first)
+        constexpr uint ROW_U32 = (D_IN * 3) / 32;
+        const size_t w_exp = (size_t)lid * D_OUT * ROW_U32;
+        const size_t sb_exp = (size_t)lid * D_OUT * N_GROUPS;
+        const uint bit_pos = c_local * 24u;
+        const uint w_off   = bit_pos >> 5;
+        const uint b_s     = bit_pos & 31u;
+        const uint need_hi = (b_s > 8u) ? 1u : 0u;
+        const uint hi_mask = need_hi ? 0xFFFFFFFFu : 0u;
+        const uint hi_sh   = (32u - b_s) & 31u;
 
         for (uint g0 = 0; g0 < N_GROUPS; g0 += 4u) {
             const uint g = g0 + g_local;
             if ((N_GROUPS % 4 == 0) || (g < N_GROUPS)) {
-                const device T* xp = x_ptr + (g << 6) + (c_local << 3);
-                float xv0 = float(xp[0]);
-                float xv1 = float(xp[1]);
-                float xv2 = float(xp[2]);
-                float xv3 = float(xp[3]);
-                float xv4 = float(xp[4]);
-                float xv5 = float(xp[5]);
-                float xv6 = float(xp[6]);
-                float xv7 = float(xp[7]);
+                const size_t xo = x_base + (g << 6) + (c_local << 3);
+                float xv0 = float(x[xo]);
+                float xv1 = float(x[xo + 1]);
+                float xv2 = float(x[xo + 2]);
+                float xv3 = float(x[xo + 3]);
+                float xv4 = float(x[xo + 4]);
+                float xv5 = float(x[xo + 5]);
+                float xv6 = float(x[xo + 6]);
+                float xv7 = float(x[xo + 7]);
                 float sum_x = (xv0 + xv1) + (xv2 + xv3) + (xv4 + xv5) + (xv6 + xv7);
 
-                const uint byte_off = g * 24u + c_local * 3u;
+                const uint u0 = g * 6u + w_off;
                 for (uint ri = 0; ri < R; ++ri) {
                     const uint row = row_base + ri;
                     if (row < D_OUT) {
-                        const device uchar* wp = w_exp + (size_t)row * ROW_BYTES + byte_off;
-                        uint packed = uint(wp[0]) | (uint(wp[1]) << 8) | (uint(wp[2]) << 16);
+                        const size_t wo = w_exp + (size_t)row * ROW_U32 + u0;
+                        uint packed = (w3[wo] >> b_s) | ((w3[wo + need_hi] & hi_mask) << hi_sh);
                         float dot_q =
                             xv0 * float(packed & 7u) +
                             xv1 * float((packed >> 3) & 7u) +
@@ -100,9 +105,8 @@ FUSED_34B_SOURCE = r"""
                             xv5 * float((packed >> 15) & 7u) +
                             xv6 * float((packed >> 18) & 7u) +
                             xv7 * float((packed >> 21) & 7u);
-                        float sc = float(s_exp[(size_t)row * N_GROUPS + g]);
-                        float bi = float(b_exp[(size_t)row * N_GROUPS + g]);
-                        acc[ri] += sc * dot_q + bi * sum_x;
+                        const size_t sbo = sb_exp + (size_t)row * N_GROUPS + g;
+                        acc[ri] += float(s3[sbo]) * dot_q + float(b3[sbo]) * sum_x;
                     }
                 }
             }
@@ -110,29 +114,28 @@ FUSED_34B_SOURCE = r"""
     } else {
         // 4-bit affine: 8 uint32 per 64-elem group, 1 uint32 per 8 elems (LSB-first)
         constexpr uint ROW_U32 = D_IN / 8;
-        const device uint* w_exp = w4 + (size_t)lid * D_OUT * ROW_U32;
-        const device ST* s_exp = s4 + (size_t)lid * D_OUT * N_GROUPS;
-        const device ST* b_exp = b4 + (size_t)lid * D_OUT * N_GROUPS;
+        const size_t w_exp = (size_t)lid * D_OUT * ROW_U32;
+        const size_t sb_exp = (size_t)lid * D_OUT * N_GROUPS;
 
         for (uint g0 = 0; g0 < N_GROUPS; g0 += 4u) {
             const uint g = g0 + g_local;
             if ((N_GROUPS % 4 == 0) || (g < N_GROUPS)) {
-                const device T* xp = x_ptr + (g << 6) + (c_local << 3);
-                float xv0 = float(xp[0]);
-                float xv1 = float(xp[1]);
-                float xv2 = float(xp[2]);
-                float xv3 = float(xp[3]);
-                float xv4 = float(xp[4]);
-                float xv5 = float(xp[5]);
-                float xv6 = float(xp[6]);
-                float xv7 = float(xp[7]);
+                const size_t xo = x_base + (g << 6) + (c_local << 3);
+                float xv0 = float(x[xo]);
+                float xv1 = float(x[xo + 1]);
+                float xv2 = float(x[xo + 2]);
+                float xv3 = float(x[xo + 3]);
+                float xv4 = float(x[xo + 4]);
+                float xv5 = float(x[xo + 5]);
+                float xv6 = float(x[xo + 6]);
+                float xv7 = float(x[xo + 7]);
                 float sum_x = (xv0 + xv1) + (xv2 + xv3) + (xv4 + xv5) + (xv6 + xv7);
 
                 const uint u32_off = (g << 3) + c_local;
                 for (uint ri = 0; ri < R; ++ri) {
                     const uint row = row_base + ri;
                     if (row < D_OUT) {
-                        uint packed = w_exp[(size_t)row * ROW_U32 + u32_off];
+                        uint packed = w4[w_exp + (size_t)row * ROW_U32 + u32_off];
                         float dot_q =
                             xv0 * float(packed & 15u) +
                             xv1 * float((packed >> 4) & 15u) +
@@ -142,21 +145,20 @@ FUSED_34B_SOURCE = r"""
                             xv5 * float((packed >> 20) & 15u) +
                             xv6 * float((packed >> 24) & 15u) +
                             xv7 * float((packed >> 28) & 15u);
-                        float sc = float(s_exp[(size_t)row * N_GROUPS + g]);
-                        float bi = float(b_exp[(size_t)row * N_GROUPS + g]);
-                        acc[ri] += sc * dot_q + bi * sum_x;
+                        const size_t sbo = sb_exp + (size_t)row * N_GROUPS + g;
+                        acc[ri] += float(s4[sbo]) * dot_q + float(b4[sbo]) * sum_x;
                     }
                 }
             }
         }
     }
 
-    device T* out_ptr = out + (size_t)(b_idx * K + e_slot) * D_OUT;
+    const size_t out_base = (size_t)(b_idx * K + e_slot) * D_OUT;
     for (uint ri = 0; ri < R; ++ri) {
         float total = simd_sum(acc[ri]);
         const uint row = row_base + ri;
         if (lane == 0u && row < D_OUT) {
-            out_ptr[row] = T(total);
+            out[out_base + row] = T(total);
         }
     }
 """
@@ -177,7 +179,7 @@ FUSED_234B_SOURCE = r"""
     const uint lid = local_idx[g_expert];
 
     const uint x_slot = (X_K == 1) ? 0u : e_slot;
-    const device T* x_ptr = x + (size_t)(b_idx * X_K + x_slot) * D_IN;
+    const size_t x_base = (size_t)(b_idx * X_K + x_slot) * D_IN;
 
     constexpr uint N_GROUPS = D_IN / 64;
     const uint g_local = lane >> 3; // 0..3
@@ -187,31 +189,32 @@ FUSED_234B_SOURCE = r"""
     for (uint ri = 0; ri < R; ++ri) acc[ri] = 0.0f;
 
     if (bid == 0u) {
-        // 2-bit affine: 16 bytes per 64-elem group, 2 bytes (1 ushort) per 8 elems (LSB-first)
-        constexpr uint ROW_U16 = D_IN / 8;
-        const device ushort* w_exp = ((const device ushort*)w2) + (size_t)lid * D_OUT * ROW_U16;
-        const device ST* s_exp = s2 + (size_t)lid * D_OUT * N_GROUPS;
-        const device ST* b_exp = b2 + (size_t)lid * D_OUT * N_GROUPS;
+        // 2-bit affine: 4 uint32 per 64-elem group, 16 bits per 8 elems (LSB-first)
+        constexpr uint ROW_U32 = D_IN / 16;
+        const size_t w_exp = (size_t)lid * D_OUT * ROW_U32;
+        const size_t sb_exp = (size_t)lid * D_OUT * N_GROUPS;
+        const uint u_half = c_local >> 1;
+        const uint u_shift = (c_local & 1u) << 4;
 
         for (uint g0 = 0; g0 < N_GROUPS; g0 += 4u) {
             const uint g = g0 + g_local;
             if ((N_GROUPS % 4 == 0) || (g < N_GROUPS)) {
-                const device T* xp = x_ptr + (g << 6) + (c_local << 3);
-                float xv0 = float(xp[0]);
-                float xv1 = float(xp[1]);
-                float xv2 = float(xp[2]);
-                float xv3 = float(xp[3]);
-                float xv4 = float(xp[4]);
-                float xv5 = float(xp[5]);
-                float xv6 = float(xp[6]);
-                float xv7 = float(xp[7]);
+                const size_t xo = x_base + (g << 6) + (c_local << 3);
+                float xv0 = float(x[xo]);
+                float xv1 = float(x[xo + 1]);
+                float xv2 = float(x[xo + 2]);
+                float xv3 = float(x[xo + 3]);
+                float xv4 = float(x[xo + 4]);
+                float xv5 = float(x[xo + 5]);
+                float xv6 = float(x[xo + 6]);
+                float xv7 = float(x[xo + 7]);
                 float sum_x = (xv0 + xv1) + (xv2 + xv3) + (xv4 + xv5) + (xv6 + xv7);
 
-                const uint u16_off = (g << 3) + c_local;
+                const uint u_off = (g << 2) + u_half;
                 for (uint ri = 0; ri < R; ++ri) {
                     const uint row = row_base + ri;
                     if (row < D_OUT) {
-                        uint packed = uint(w_exp[(size_t)row * ROW_U16 + u16_off]);
+                        uint packed = w2[w_exp + (size_t)row * ROW_U32 + u_off] >> u_shift;
                         float dot_q =
                             xv0 * float(packed & 3u) +
                             xv1 * float((packed >> 2) & 3u) +
@@ -221,40 +224,44 @@ FUSED_234B_SOURCE = r"""
                             xv5 * float((packed >> 10) & 3u) +
                             xv6 * float((packed >> 12) & 3u) +
                             xv7 * float((packed >> 14) & 3u);
-                        float sc = float(s_exp[(size_t)row * N_GROUPS + g]);
-                        float bi = float(b_exp[(size_t)row * N_GROUPS + g]);
-                        acc[ri] += sc * dot_q + bi * sum_x;
+                        const size_t sbo = sb_exp + (size_t)row * N_GROUPS + g;
+                        acc[ri] += float(s2[sbo]) * dot_q + float(b2[sbo]) * sum_x;
                     }
                 }
             }
         }
     } else if (bid == 1u) {
-        // 3-bit affine
-        constexpr uint ROW_BYTES = (D_IN * 3) / 8;
-        const device uchar* w_exp = ((const device uchar*)w3) + (size_t)lid * D_OUT * ROW_BYTES;
-        const device ST* s_exp = s3 + (size_t)lid * D_OUT * N_GROUPS;
-        const device ST* b_exp = b3 + (size_t)lid * D_OUT * N_GROUPS;
+        // 3-bit affine: 6 uint32 per 64-elem group
+        constexpr uint ROW_U32 = (D_IN * 3) / 32;
+        const size_t w_exp = (size_t)lid * D_OUT * ROW_U32;
+        const size_t sb_exp = (size_t)lid * D_OUT * N_GROUPS;
+        const uint bit_pos = c_local * 24u;
+        const uint w_off   = bit_pos >> 5;
+        const uint b_s     = bit_pos & 31u;
+        const uint need_hi = (b_s > 8u) ? 1u : 0u;
+        const uint hi_mask = need_hi ? 0xFFFFFFFFu : 0u;
+        const uint hi_sh   = (32u - b_s) & 31u;
 
         for (uint g0 = 0; g0 < N_GROUPS; g0 += 4u) {
             const uint g = g0 + g_local;
             if ((N_GROUPS % 4 == 0) || (g < N_GROUPS)) {
-                const device T* xp = x_ptr + (g << 6) + (c_local << 3);
-                float xv0 = float(xp[0]);
-                float xv1 = float(xp[1]);
-                float xv2 = float(xp[2]);
-                float xv3 = float(xp[3]);
-                float xv4 = float(xp[4]);
-                float xv5 = float(xp[5]);
-                float xv6 = float(xp[6]);
-                float xv7 = float(xp[7]);
+                const size_t xo = x_base + (g << 6) + (c_local << 3);
+                float xv0 = float(x[xo]);
+                float xv1 = float(x[xo + 1]);
+                float xv2 = float(x[xo + 2]);
+                float xv3 = float(x[xo + 3]);
+                float xv4 = float(x[xo + 4]);
+                float xv5 = float(x[xo + 5]);
+                float xv6 = float(x[xo + 6]);
+                float xv7 = float(x[xo + 7]);
                 float sum_x = (xv0 + xv1) + (xv2 + xv3) + (xv4 + xv5) + (xv6 + xv7);
 
-                const uint byte_off = g * 24u + c_local * 3u;
+                const uint u0 = g * 6u + w_off;
                 for (uint ri = 0; ri < R; ++ri) {
                     const uint row = row_base + ri;
                     if (row < D_OUT) {
-                        const device uchar* wp = w_exp + (size_t)row * ROW_BYTES + byte_off;
-                        uint packed = uint(wp[0]) | (uint(wp[1]) << 8) | (uint(wp[2]) << 16);
+                        const size_t wo = w_exp + (size_t)row * ROW_U32 + u0;
+                        uint packed = (w3[wo] >> b_s) | ((w3[wo + need_hi] & hi_mask) << hi_sh);
                         float dot_q =
                             xv0 * float(packed & 7u) +
                             xv1 * float((packed >> 3) & 7u) +
@@ -264,39 +271,37 @@ FUSED_234B_SOURCE = r"""
                             xv5 * float((packed >> 15) & 7u) +
                             xv6 * float((packed >> 18) & 7u) +
                             xv7 * float((packed >> 21) & 7u);
-                        float sc = float(s_exp[(size_t)row * N_GROUPS + g]);
-                        float bi = float(b_exp[(size_t)row * N_GROUPS + g]);
-                        acc[ri] += sc * dot_q + bi * sum_x;
+                        const size_t sbo = sb_exp + (size_t)row * N_GROUPS + g;
+                        acc[ri] += float(s3[sbo]) * dot_q + float(b3[sbo]) * sum_x;
                     }
                 }
             }
         }
     } else {
-        // 4-bit affine
+        // 4-bit affine: 8 uint32 per 64-elem group
         constexpr uint ROW_U32 = D_IN / 8;
-        const device uint* w_exp = w4 + (size_t)lid * D_OUT * ROW_U32;
-        const device ST* s_exp = s4 + (size_t)lid * D_OUT * N_GROUPS;
-        const device ST* b_exp = b4 + (size_t)lid * D_OUT * N_GROUPS;
+        const size_t w_exp = (size_t)lid * D_OUT * ROW_U32;
+        const size_t sb_exp = (size_t)lid * D_OUT * N_GROUPS;
 
         for (uint g0 = 0; g0 < N_GROUPS; g0 += 4u) {
             const uint g = g0 + g_local;
             if ((N_GROUPS % 4 == 0) || (g < N_GROUPS)) {
-                const device T* xp = x_ptr + (g << 6) + (c_local << 3);
-                float xv0 = float(xp[0]);
-                float xv1 = float(xp[1]);
-                float xv2 = float(xp[2]);
-                float xv3 = float(xp[3]);
-                float xv4 = float(xp[4]);
-                float xv5 = float(xp[5]);
-                float xv6 = float(xp[6]);
-                float xv7 = float(xp[7]);
+                const size_t xo = x_base + (g << 6) + (c_local << 3);
+                float xv0 = float(x[xo]);
+                float xv1 = float(x[xo + 1]);
+                float xv2 = float(x[xo + 2]);
+                float xv3 = float(x[xo + 3]);
+                float xv4 = float(x[xo + 4]);
+                float xv5 = float(x[xo + 5]);
+                float xv6 = float(x[xo + 6]);
+                float xv7 = float(x[xo + 7]);
                 float sum_x = (xv0 + xv1) + (xv2 + xv3) + (xv4 + xv5) + (xv6 + xv7);
 
                 const uint u32_off = (g << 3) + c_local;
                 for (uint ri = 0; ri < R; ++ri) {
                     const uint row = row_base + ri;
                     if (row < D_OUT) {
-                        uint packed = w_exp[(size_t)row * ROW_U32 + u32_off];
+                        uint packed = w4[w_exp + (size_t)row * ROW_U32 + u32_off];
                         float dot_q =
                             xv0 * float(packed & 15u) +
                             xv1 * float((packed >> 4) & 15u) +
@@ -306,21 +311,20 @@ FUSED_234B_SOURCE = r"""
                             xv5 * float((packed >> 20) & 15u) +
                             xv6 * float((packed >> 24) & 15u) +
                             xv7 * float((packed >> 28) & 15u);
-                        float sc = float(s_exp[(size_t)row * N_GROUPS + g]);
-                        float bi = float(b_exp[(size_t)row * N_GROUPS + g]);
-                        acc[ri] += sc * dot_q + bi * sum_x;
+                        const size_t sbo = sb_exp + (size_t)row * N_GROUPS + g;
+                        acc[ri] += float(s4[sbo]) * dot_q + float(b4[sbo]) * sum_x;
                     }
                 }
             }
         }
     }
 
-    device T* out_ptr = out + (size_t)(b_idx * K + e_slot) * D_OUT;
+    const size_t out_base = (size_t)(b_idx * K + e_slot) * D_OUT;
     for (uint ri = 0; ri < R; ++ri) {
         float total = simd_sum(acc[ri]);
         const uint row = row_base + ri;
         if (lane == 0u && row < D_OUT) {
-            out_ptr[row] = T(total);
+            out[out_base + row] = T(total);
         }
     }
 """
