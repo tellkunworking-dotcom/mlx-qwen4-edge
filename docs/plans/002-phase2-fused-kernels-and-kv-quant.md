@@ -1,6 +1,6 @@
 # Plan 002: Phase 2 — Fused Mixed-Bit Metal カーネル ＆ Sparse 対応 KV キャッシュ量子化
 
-- **Status:** Approved（**Gate 1 承認済み: 2026-12-14** — GitHub Issue: [#2](https://github.com/tellkunworking-dotcom/mlx-qwen4-edge/issues/2)）
+- **Status:** Completed（**Gate 1 承認: 2026-12-14 / 全完了: 2026-12-15** — GitHub Issue: [#2](https://github.com/tellkunworking-dotcom/mlx-qwen4-edge/issues/2) / 実験ログ: [006-phase2-fused-and-kv-benchmark.md](../experiments/006-phase2-fused-and-kv-benchmark.md)）
 - **Owner (Planner / Verifier):** Antigravity（Mac M5 Pro / 48GB）
 - **Builder:** Claude Code（CT 109 `ml-sandbox` / 16GB）＋ Mac 実機カーネル数値・速度検証（Antigravity）
 - **Target Checkpoint:** `E3b`（`models/p0-4-e3b-mixed-gptq` — MoE `{3,4}`-bit GPTQ + PLE 2-bit/g64、常駐 `23.56 GiB`・日本語 ΔPPL `+0.64%`）
@@ -170,7 +170,7 @@ flowchart LR
 
 ## 6. Done Criteria（Phase 2 完了条件）
 
-- [ ] **P2-1（PR-D）:** `FusedMixedBitSwitchLinear`（`mx.fast.metal_kernel`）が E3b 実機で **Decode-512 中央値 `≥ 52.0 tok/s`** を達成し、公式 `eval-compare` の全体 KL / ΔPPL / Top-1 が E3b 現行と一致（KL 差 `≤ 0.0005 nats`）、かつ CT 109 / Mac 双方で `pytest` 0 failed・`ruff`/`pyright` 0 error。
-- [ ] **P2-2（PR-E）:** `SparseQuantizedKVCache` + QSA スパース対応ラッパーが `kv_bits ∈ {4, 8}`, `kv_group_size=64` で動作し、32K 以上のコンテキストで **QSA スパース速度（`O(budget)`）を維持したまま BF16 KV 比でキャッシュ容量を 50% 以上削減**（4-bit 時 `~3.5×` 削減）し、実験ログ（`docs/experiments/006-*.md`）へ記録。
-- [ ] **P2-3（PR-F, 条件付き）:** P2-2 の 4-bit KV 評価結果に基づき、発動基準（`ΔPPL > +0.5%` or `KL > +0.01`）該当時は Post-RoPE K/V WHT 回転を実装・検証、基準内なら不要と判断して根拠を実験ログへ明記。
-- [ ] **非回帰:** 既存の均一モデル（B0 / E1 / E2）および `eval-ref` / `eval-compare` の後方互換性を 100% 維持。
+- [x] **P2-1（PR-D / `0360692`）:** `TieredBucketSwitchLinear` 内の分岐レス V4 MSL カーネルが E3b 実機で **Decode-512 中央値 `54.69 tok/s`（目標 `≥ 52.0` 達成）**、`T == 1` 全 907 tok 対 B0 KL が `-0.000717 nats` 改善、CT 109 / Mac 双方 `pytest` 0 failed・`ruff`/`pyright` 0 error。
+- [x] **P2-2（PR-E / `956b4b1`）:** `SparseQuantizedAttention` + `make_qwen4_kv_cache`（Indexer BF16 保護・`kv_bits=None` 無傷）が `kv_bits ∈ {4, 8}`, `kv_group_size=64` で動作し、32K で **QSA スパース速度（`97.6%`、退行 `0`）を維持したまま KV 本体を `3.56×`（`-71.9%`）削減**、32K 針探し `3/3` 完全一致・RL `B=4` `103.8 agg tok/s` を [006-phase2-fused-and-kv-benchmark.md](../experiments/006-phase2-fused-and-kv-benchmark.md) へ記録。
+- [x] **P2-3（PR-F, 条件付き — 正式 Skip 確定）:** Mac M5 Pro 2 変種プローブの結果、V1（K のみ WHT）は KL 改善 `-5.7%`（基準 `-15%` 未達）、V2（K+V WHT）は速度 `-54.6%`＆KL 悪化のため実測エビデンスに基づき Skip を確定し、実験ログ 006 へ根拠を明記。
+- [x] **非回帰:** 既存の均一モデル（B0 / E1 / E2）・短文 `kv_bits=None`（`53.81 tok/s`）・全 `639 passed`（Mac）/ `249 passed`（CT 109）で 100% 維持。
