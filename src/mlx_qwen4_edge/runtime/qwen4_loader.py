@@ -32,6 +32,11 @@ import mlx.nn as nn
 import psutil
 
 from mlx_qwen4_edge.rotation.hadamard import rotate_activation
+from mlx_qwen4_edge.runtime.kv_quant import (
+    DEFAULT_KV_GROUP_SIZE,
+    patch_sparse_quant_kv,
+    validate_kv_quant_config,
+)
 from mlx_qwen4_edge.runtime.tiered_moe import (
     QuantizedBucketLinear,
     TieredBucketSwitchLinear,
@@ -260,6 +265,8 @@ def load_qwen4_model(
     rotated: bool = False,
     require_metal: bool = True,
     fused_metal: bool = True,
+    kv_bits: int | None = None,
+    kv_group_size: int = DEFAULT_KV_GROUP_SIZE,
 ) -> tuple[Any, dict[str, Any]]:
     """Load a quantized Qwen4 checkpoint into ``qwen4_exp.Model`` (``strict=True``).
 
@@ -267,7 +274,11 @@ def load_qwen4_model(
     (required for WHT-converted checkpoints such as E1; never for B0).
     ``fused_metal=False`` disables the P2-1 fused mixed-bit Decode kernel (A/B baseline);
     it only affects tiered checkpoints (E3b): uniform B0 / E1 / E2 are unchanged.
+    ``kv_bits in (4, 8)`` enables the P2-2 QSA-sparse quantized KV cache (``cache[0]`` only,
+    Indexer stays BF16) via ``model.make_cache``; ``None`` (default) leaves the model as is.
     """
+    if kv_bits is not None:
+        validate_kv_quant_config(kv_bits, kv_group_size)  # fail before the 35B load
     if require_metal and not mx.metal.is_available():
         raise RuntimeError("load_qwen4_model is Mac-only (Metal unavailable; CT 109 guard)")
     from mlx_lm.models import qwen4_exp  # type: ignore[import-not-found]
@@ -300,6 +311,8 @@ def load_qwen4_model(
         if patched == 0 or (expected is not None and patched != expected):
             raise RuntimeError(f"rotated: patched {patched} MoE layers, expected {expected}")
     model.eval()
+    # P2-2: after strict load (wrapping re-parents self_attn params); no-op for kv_bits=None
+    patch_sparse_quant_kv(model, kv_bits=kv_bits, kv_group_size=kv_group_size)
     mx.eval(model.parameters())
     gc.collect()
     mx.clear_cache()
@@ -311,6 +324,9 @@ def load_qwen4_model(
         "patched_moe_layers": patched,
         "quant_module_counts": quant_counts,
         "tiered_module_counts": tiered_counts,
+        "kv_bits": kv_bits,
+        "kv_group_size": kv_group_size if kv_bits is not None else None,
+        "sparse_kv_patched": kv_bits is not None,
         "active_mem_gib": mx.get_active_memory() / GIB,
         "peak_load_mem_gib": mx.get_peak_memory() / GIB,
         "process_rss_gib": psutil.Process().memory_info().rss / GIB,
