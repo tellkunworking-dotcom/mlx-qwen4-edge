@@ -1,0 +1,5 @@
+name = "mlx_qwen4_edge_formal"
+defaultTargets = ["MlxQwen4Edge"]
+
+[[lean_lib]]
+name = "MlxQwen4Edge"
