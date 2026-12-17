@@ -1,6 +1,6 @@
 # Plan 001: Phase 1 — `Qwen4-35B-A3B` 段階的量子化パイプライン（P0-1 〜 P0-4）
 
-- **Status:** Approved（**Gate 1 承認済み: 2026-12-12** — GitHub Issue: [#1](https://github.com/tellkunworking-dotcom/mlx-qwen4-edge/issues/1)）
+- **Status:** Completed（**2026-12-17 完了** — P0-1 / P0-1.5 / P0-2 / P0-4 / Pure Lean 4 完了、P0-3 SpinQuant は `Deferred`；GitHub Issue: [#1](https://github.com/tellkunworking-dotcom/mlx-qwen4-edge/issues/1)）
 - **Owner (Planner / Verifier):** Antigravity
 - **Builder / Quantizer:** Claude Code（CT 109 `ml-sandbox`）
 - **Target Model:** `Qwen/Qwen4-35B-A3B`（56.82B params / 33 shards / BF16 113.65 GB）
