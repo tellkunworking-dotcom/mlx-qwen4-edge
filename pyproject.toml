@@ -1,6 +1,6 @@
 [project]
 name = "mlx-qwen4-edge"
-version = "0.1.0"
+version = "1.0.0"
 description = "MLX extension for Qwen4 35B-A3B: Hadamard 3-bit quantization, dynamic layer skipping, KV compression, and ANE-GPU speculative decoding."
 readme = "README.md"
 requires-python = ">=3.12"
