@@ -4,7 +4,7 @@
 
 `Qwen/Qwen4-35B-A3B` ships with **56.82B total parameters** (33 BF16 shards, `113.65 GB`): `32.21B` routed MoE experts (40 layers × 256 experts, Top-8), `20.48B` Layer-1 N-gram Per-Layer Embeddings (PLE, 128 shards), `2.83B` dense/attention/embedding layers (30 GatedDeltaNet + 10 QSA sparse attention), `0.86B` inline MTP head, and `0.45B` vision tower. A standard 4-bit MLX checkpoint (`unsloth/Qwen4-35B-A3B-MLX-4bit`, **B0**) consumes **31.67 GiB** resident memory on a 48 GB Mac, leaving limited headroom for long context, IDEs, or batched rollouts.
 
-`mlx-qwen4-edge` compresses `Qwen/Qwen4-35B-A3B` to **23.49–23.56 GiB active resident memory (`-8.19 GiB` / `-25.8%` vs. 4-bit B0)** via shard-by-shard streaming quantization (peak `< 4.4 GiB` RAM on a 16 GiB CPU host), recovers decode speed to **54.69 tok/s** with a branchless custom Metal kernel, compresses 32K KV cache by **3.56×** without losing QSA sparsity, and matches 4-bit B0 in blind Japanese downstream evaluation (`6–8–6` dead heat on ELYZA-tasks-100).
+`mlx-qwen4-edge` compresses `Qwen/Qwen4-35B-A3B` to **23.49–23.56 GiB active resident memory (`-8.19 GiB` / `-25.8%` vs. 4-bit B0)** via shard-by-shard streaming quantization (peak `4.47 GiB` RAM on a 16 GiB CPU host), recovers decode speed to **54.69 tok/s** with a branchless custom Metal kernel, compresses 32K KV cache by **3.56×** without losing QSA sparsity, and matches 4-bit B0 in blind Japanese downstream evaluation (`6–8–6` dead heat on ELYZA-tasks-100).
 
 ---
 
