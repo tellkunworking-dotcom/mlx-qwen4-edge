@@ -4,8 +4,8 @@
 - **Goal**: Apple MLX を拡張し、`Qwen4-35B-A3B` を MacBook Pro (M5 Pro / 48GB) 上で低容量・高精度・高日本語性能で稼働させる。
 - **Infra**:
   - `Mac (M5 Pro / 48GB)`: Antigravity（設計・指揮）および `uv --extra mac` 隔離環境での実機推論・ベンチマーク。
-  - `CT 109 (ml-sandbox / 192.168.1.210)`: Ubuntu 24.04 x86_64, RAM 16GB limit, `/mnt/models` 150GB。Claude Code（実装・単体テスト・レイヤ単位量子化）。
-  - `CT 103 (ci-ops / 192.168.1.204)`: Forgejo / Actions Runner / GitHub Push Mirror。
+  - `CT 109 (ml-sandbox / <LINUX_HOST_IP>)`: Ubuntu 24.04 x86_64, RAM 16GB limit, `/mnt/models` 150GB。Claude Code（実装・単体テスト・レイヤ単位量子化）。
+  - `CT 103 (ci-ops / <FORGEJO_HOST>)`: Forgejo / Actions Runner / GitHub Push Mirror。
 
 ## 2. Division of Roles
 - **Antigravity (Planner / Verifier)**:
@@ -49,7 +49,7 @@
 ## 5. Forgejo vs GitHub Operations & Issue Sync Rules
 - **Source of Truth Split**:
   - **GitHub (`tellkunworking-dotcom/mlx-qwen4-edge`)**: Issue 管理・マクロプラン承認（Gate 1）・異常エスカレーション（Gate 2）・進捗報告（Gate 3）。テンプレートは `.github/ISSUE_TEMPLATE/` を使用する。
-  - **Forgejo (`http://192.168.1.204:3000/terukun/mlx-qwen4-edge.git`)**: コード Push・CI 実行・PR 作成および `main` マージの正本（GitHub へは一方向 Push Mirror。GitHub 側での PR マージは禁止）。PR テンプレートは `.forgejo/PULL_REQUEST_TEMPLATE.md` を使用する。
+  - **Forgejo (`http://<FORGEJO_HOST>:3000/<FORGEJO_OWNER>/mlx-qwen4-edge.git`)**: コード Push・CI 実行・PR 作成および `main` マージの正本（GitHub へは一方向 Push Mirror。GitHub 側での PR マージは禁止）。PR テンプレートは `.forgejo/PULL_REQUEST_TEMPLATE.md` を使用する。
 - **Mandatory PR-to-Issue Knowledge Sync**:
   - Push Mirror では Forgejo PR の本文・コメントが GitHub に同期されないため、**Forgejo で PR を作成したら、必須項目（Intent & Rejected Alternatives ＋ 4 セクション）の知識還元サマリを対応する GitHub Issue にも必ずコメント転記する**。
   - **Gate 2.5（Antigravity 一次レビュー）の審査結果（`REJECT` 指摘・再提出・最終 `PASS` 所見）もすべて同じ GitHub Issue スレッド上へ集約記録する**（Forgejo API 連携は不要）。

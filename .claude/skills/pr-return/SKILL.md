@@ -21,7 +21,7 @@ description: .forgejo/PULL_REQUEST_TEMPLATE.md に沿った知識還元 4 セク
 4. **Trade-offs & ADRs:** 関連する `docs/decisions/`・`docs/experiments/` へのリンクと設計判断の要約。
 
 ## 3. Forgejo PR 作成（正本）
-- 正本リポジトリ（Forgejo: `http://192.168.1.204:3000/terukun/mlx-qwen4-edge`）上で、`main` 宛の PR を上記テンプレート本文で作成する（`tea` CLI / API が未設定の場合は、生成した PR 本文を提示して人間に作成を依頼する）。
+- 正本リポジトリ（Forgejo: `http://<FORGEJO_HOST>:3000/<FORGEJO_OWNER>/mlx-qwen4-edge`）上で、`main` 宛の PR を上記テンプレート本文で作成する（`tea` CLI / API が未設定の場合は、生成した PR 本文を提示して人間に作成を依頼する）。
 - **禁止:** GitHub 側（Push Mirror）で PR をマージしてはならない。
 
 ## 4. 対応 GitHub Issue への意図・知識還元サマリ転記（必須）
