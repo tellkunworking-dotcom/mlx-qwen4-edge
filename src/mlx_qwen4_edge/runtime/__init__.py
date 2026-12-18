@@ -22,8 +22,10 @@ from mlx_qwen4_edge.runtime.kv_quant import (
     gather_dequantize_kv_1d,
     gather_dequantize_kv_prefill_block,
     get_sparse_kv_stats,
+    make_adaptive_kv_cache,
     make_qwen4_kv_cache,
     patch_sparse_quant_kv,
+    select_adaptive_kv_bits,
 )
 from mlx_qwen4_edge.runtime.memory import wired_memory_limit
 from mlx_qwen4_edge.runtime.qwen4_loader import (
@@ -81,6 +83,8 @@ __all__ = [
     "get_sparse_kv_stats",
     "make_qwen4_kv_cache",
     "patch_sparse_quant_kv",
+    "make_adaptive_kv_cache",
+    "select_adaptive_kv_bits",
     "JaGuardLogitsProcessor",
     "JaGuardTables",
     "build_ja_guard_processor",

@@ -25,7 +25,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -35,7 +35,7 @@ from mlx_qwen4_edge.rotation.hadamard import rotate_activation
 from mlx_qwen4_edge.runtime.kv_quant import (
     DEFAULT_KV_GROUP_SIZE,
     patch_sparse_quant_kv,
-    validate_kv_quant_config,
+    validate_kv_mode,
 )
 from mlx_qwen4_edge.runtime.tiered_moe import (
     QuantizedBucketLinear,
@@ -265,7 +265,7 @@ def load_qwen4_model(
     rotated: bool = False,
     require_metal: bool = True,
     fused_metal: bool = True,
-    kv_bits: int | None = None,
+    kv_bits: int | Literal["auto"] | None = None,
     kv_group_size: int = DEFAULT_KV_GROUP_SIZE,
 ) -> tuple[Any, dict[str, Any]]:
     """Load a quantized Qwen4 checkpoint into ``qwen4_exp.Model`` (``strict=True``).
@@ -276,9 +276,10 @@ def load_qwen4_model(
     it only affects tiered checkpoints (E3b): uniform B0 / E1 / E2 are unchanged.
     ``kv_bits in (4, 8)`` enables the P2-2 QSA-sparse quantized KV cache (``cache[0]`` only,
     Indexer stays BF16) via ``model.make_cache``; ``None`` (default) leaves the model as is.
+    ``kv_bits="auto"`` (P3-1) wraps the QSA layers but keeps the BF16 ``make_cache``; build
+    per-request caches with ``kv_quant.make_adaptive_kv_cache``.
     """
-    if kv_bits is not None:
-        validate_kv_quant_config(kv_bits, kv_group_size)  # fail before the 35B load
+    validate_kv_mode(kv_bits, kv_group_size)  # fail before the 35B load
     if require_metal and not mx.metal.is_available():
         raise RuntimeError("load_qwen4_model is Mac-only (Metal unavailable; CT 109 guard)")
     from mlx_lm.models import qwen4_exp  # type: ignore[import-not-found]
