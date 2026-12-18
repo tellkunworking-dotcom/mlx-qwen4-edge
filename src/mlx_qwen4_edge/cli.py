@@ -2,8 +2,9 @@
 
 ``inspect`` / ``quantize`` / ``quantize-hf`` / ``verify`` (CT 109; ``--hessian-dir`` enables
 P0-2 GPTQ), ``allocate`` (P0-4 MCKP mixed-bit allocation, CT 109),
-``calibrate`` (P0-2/P0-4 Hessian + MoE activity collection, Mac) and
-``eval-ref`` / ``eval-compare`` (ADR-001 two-pass evaluation, Mac).
+``calibrate`` (P0-2/P0-4 Hessian + MoE activity collection, Mac),
+``eval-ref`` / ``eval-compare`` (ADR-001 two-pass evaluation, Mac) and
+``serve`` (P3-1 OpenAI-compatible local server, Mac).
 """
 
 from __future__ import annotations
@@ -34,7 +35,11 @@ from mlx_qwen4_edge.eval.two_pass import run_pass1_reference, run_pass2_compare
 from mlx_qwen4_edge.inspect_model import plan_model
 from mlx_qwen4_edge.quant.gptq import GPTQConfig
 from mlx_qwen4_edge.quant.pipeline import convert_hf_model, convert_model, verify_output
+from mlx_qwen4_edge.runtime.kv_quant import DEFAULT_ADAPTIVE_KV_THRESHOLD, DEFAULT_KV_GROUP_SIZE
+from mlx_qwen4_edge.runtime.memory import wired_memory_limit
 from mlx_qwen4_edge.streaming import GIB, DiskGuard, RSSGuard, atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -320,6 +325,92 @@ def _add_eval_options(p: argparse.ArgumentParser) -> None:
     )
 
 
+def parse_kv_bits(value: str) -> int | str | None:
+    """``--kv-bits``: ``none`` -> ``None``, ``auto`` -> ``"auto"``, ``4`` / ``8`` -> int."""
+    v = value.strip().lower()
+    if v == "none":
+        return None
+    if v == "auto":
+        return "auto"
+    if v in ("4", "8"):
+        return int(v)
+    raise argparse.ArgumentTypeError(f"invalid --kv-bits {value!r} (none, auto, 4, 8)")
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    from mlx_qwen4_edge.server.openai_server import MLXQwen4Engine, OpenAIServer
+
+    limit = int(args.wired_limit_gib * GIB) if args.wired_limit_gib is not None else None
+    with wired_memory_limit(limit) as applied:  # held for the whole server lifetime
+        engine = MLXQwen4Engine(
+            args.model_dir,
+            model_id=args.model_id,
+            rotated=args.rotated,
+            fused_metal=args.fused_metal,
+            tokenizer_path=args.tokenizer,
+            kv_bits=args.kv_bits,
+            kv_group_size=args.kv_group_size,
+            adaptive_kv_threshold=args.adaptive_kv_threshold,
+            default_ja_guard=args.default_ja_guard,
+            ja_guard_cache_dir=args.ja_guard_cache_dir,
+            wired_limit_bytes=applied,
+        )
+        server = OpenAIServer(engine, args.host, args.port, cors_origin=args.cors_origin)
+        host, port = server.address
+        logger.info(
+            "serving %s on http://%s:%d/v1 (kv_bits=%s)", engine.model_id, host, port, args.kv_bits
+        )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            logger.info("KeyboardInterrupt: shutting down")
+        finally:
+            server.server_close()
+    return 0
+
+
+def _add_serve_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p = sub.add_parser("serve", help="P3-1 OpenAI-compatible local server (Mac)")
+    p.add_argument("model_dir", type=Path)
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--model-id", help="model id reported by /v1/models (default: dir name)")
+    p.add_argument(
+        "--rotated", action="store_true", help="WHT-converted checkpoint (RotatedSwitchGLU)"
+    )
+    p.add_argument(
+        "--no-fused-metal",
+        dest="fused_metal",
+        action="store_false",
+        help="disable the P2-1 fused mixed-bit Metal Decode kernel",
+    )
+    p.add_argument("--tokenizer", type=Path, help="tokenizer dir (default: model_dir)")
+    p.add_argument(
+        "--wired-limit-gib", type=float, help="mx.set_wired_limit (default: system limit)"
+    )
+    p.add_argument(
+        "--kv-bits",
+        type=parse_kv_bits,
+        default="auto",
+        help="none | auto (BF16 <= threshold, else 4-bit QSA cache) | 4 | 8 (default: auto)",
+    )
+    p.add_argument("--kv-group-size", type=int, default=DEFAULT_KV_GROUP_SIZE)
+    p.add_argument(
+        "--adaptive-kv-threshold",
+        type=int,
+        default=DEFAULT_ADAPTIVE_KV_THRESHOLD,
+        help="prompt + max_tokens above this -> 4-bit KV (kv_bits=auto)",
+    )
+    p.add_argument(
+        "--default-ja-guard",
+        action="store_true",
+        help="enable the non-JIS Simplified-Chinese guard unless a request disables it",
+    )
+    p.add_argument("--ja-guard-cache-dir", type=Path, help="ja_guard .npz table cache dir")
+    p.add_argument("--cors-origin", default="*", help="Access-Control-Allow-Origin value")
+    p.set_defaults(func=_cmd_serve)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mlx-qwen4-edge")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -401,6 +492,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--baseline-name", default="B0")
     _add_eval_options(p)
     p.set_defaults(func=_cmd_eval_compare)
+
+    _add_serve_parser(sub)
     return parser
 
 
