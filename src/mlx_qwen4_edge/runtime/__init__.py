@@ -1,6 +1,6 @@
 """Mac inference runtime: rotated MoE wrapper (P0-1), zero-sync tiered mixed-bit experts
 (P0-4), fused mixed-bit Metal Decode kernel (P2-1), QSA-sparse quantized KV cache (P2-2),
-standard SDPA, wired-memory helper."""
+non-JIS Simplified-Chinese guard (P3-1), standard SDPA, wired-memory helper."""
 
 from mlx_qwen4_edge.runtime.attention import sdpa
 from mlx_qwen4_edge.runtime.fused_tiered_moe import (
@@ -8,6 +8,13 @@ from mlx_qwen4_edge.runtime.fused_tiered_moe import (
     FUSED_234B_SOURCE,
     can_use_fused_metal,
     fused_tiered_gather_qmv,
+)
+from mlx_qwen4_edge.runtime.ja_guard import (
+    JaGuardLogitsProcessor,
+    JaGuardTables,
+    build_ja_guard_processor,
+    build_ja_guard_tables,
+    load_or_build_ja_guard_tables,
 )
 from mlx_qwen4_edge.runtime.kv_quant import (
     SparseKVStats,
@@ -74,4 +81,9 @@ __all__ = [
     "get_sparse_kv_stats",
     "make_qwen4_kv_cache",
     "patch_sparse_quant_kv",
+    "JaGuardLogitsProcessor",
+    "JaGuardTables",
+    "build_ja_guard_processor",
+    "build_ja_guard_tables",
+    "load_or_build_ja_guard_tables",
 ]
