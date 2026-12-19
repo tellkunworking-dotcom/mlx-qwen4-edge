@@ -231,14 +231,24 @@ def load_lora_adapters(model: nn.Module, path: Path) -> dict[str, Any]:
     }
 
 
+_MASK_MODULES = ("mlx_lm.layers.attention", "mlx_lm.models.base")
+
+
 def _causal_mask(h: mx.array) -> Any:
-    """``mlx_lm`` ``create_attention_mask`` when available (Mac), else an additive array."""
-    try:
-        base = importlib.import_module("mlx_lm.models.base")
-    except ImportError:  # CT 109: no mlx_lm
-        t_len = h.shape[1]
-        return nn.MultiHeadAttention.create_additive_causal_mask(t_len).astype(h.dtype)
-    return base.create_attention_mask(h, None)
+    """``mlx_lm`` ``create_attention_mask`` when available (Mac), else an additive array.
+
+    ``mlx-lm @ ba37bdb78`` moved it to ``mlx_lm.layers.attention``; older trees keep it
+    in ``mlx_lm.models.base``. Probe both, newest first.
+    """
+    for mod_name in _MASK_MODULES:
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:  # CT 109: no mlx_lm
+            continue
+        fn = getattr(mod, "create_attention_mask", None)
+        if fn is not None:
+            return fn(h, None)
+    return nn.MultiHeadAttention.create_additive_causal_mask(h.shape[1]).astype(h.dtype)
 
 
 def forward_hidden_checkpointed(

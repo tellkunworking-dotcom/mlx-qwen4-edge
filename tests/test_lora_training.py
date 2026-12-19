@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -327,6 +329,36 @@ def test_forward_hidden_shapes_and_explicit_mask() -> None:
     assert h.shape == (2, 7, D) and one.shape == (2, 1, D)
     assert max_abs(h, h2) < 1e-5
     assert max_abs(one, h[:, :1]) < 1e-5  # causal: token 0 sees only itself
+
+
+def test_causal_mask_resolves_layers_attention_then_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate 2.5 BLOCKER-1: ``mlx-lm @ ba37bdb78`` has no ``models.base.create_attention_mask``."""
+    from mlx_qwen4_edge.training.lora import _causal_mask
+
+    h = mx.zeros((2, 5, D), dtype=mx.bfloat16)
+    calls: list[tuple[tuple[int, ...], Any]] = []
+
+    def fake_create(x: mx.array, cache: Any) -> str:
+        calls.append((tuple(x.shape), cache))
+        return "causal"
+
+    layers_attn = types.ModuleType("mlx_lm.layers.attention")
+    layers_attn.create_attention_mask = fake_create  # type: ignore[attr-defined]
+    base_without = types.ModuleType("mlx_lm.models.base")  # exists, but lacks the helper
+    monkeypatch.setitem(sys.modules, "mlx_lm.layers.attention", layers_attn)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.base", base_without)
+    assert _causal_mask(h) == "causal"
+    assert calls == [((2, 5, D), None)]
+
+    # Neither module importable (CT 109) -> additive causal array in h.dtype.
+    monkeypatch.setitem(sys.modules, "mlx_lm.layers.attention", None)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.base", None)
+    mask = _causal_mask(h)
+    expected = nn.MultiHeadAttention.create_additive_causal_mask(5).astype(mx.bfloat16)
+    assert isinstance(mask, mx.array) and mask.dtype == mx.bfloat16 and mask.shape == (5, 5)
+    assert mx.array_equal(mask, expected).item()
 
 
 # --------------------------------------------------------------------------------------
