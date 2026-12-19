@@ -13,6 +13,10 @@ the QSA path alive on a quantized ``cache[0]``:
 * Gate 1 Guard 3: only ``cache[0]`` (Attention K/V) is quantized; ``cache[1]`` (Indexer)
   stays a BF16 ``KVCache`` so the top-k block selection itself is unaffected.
 * Opt-in: ``kv_bits=None`` never touches the model (zero short-context overhead).
+* Adaptive (P3-1, ``kv_bits="auto"``): layers are wrapped once at load time but
+  ``model.make_cache`` stays the BF16 factory; ``make_adaptive_kv_cache`` picks BF16 or a
+  4-bit ``cache[0]`` per request from ``prompt_tokens + max_tokens`` (no mid-generation
+  conversion). A BF16 ``cache[0]`` makes the wrapper a zero-overhead passthrough.
 
 CT 109 has no ``mlx_lm``: nothing here imports it at module level. ``make_qwen4_kv_cache``
 imports ``mlx_lm.models.cache`` lazily (class overrides allowed for tests) and the dense
@@ -28,7 +32,7 @@ import importlib
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from functools import cache, partial
-from typing import Any
+from typing import Any, Literal
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -38,6 +42,10 @@ SUPPORTED_KV_GROUP_SIZES = (32, 64, 128)
 DEFAULT_KV_GROUP_SIZE = 64
 QUERY_BLOCK_SIZE = 128  # Prefill query chunk: bounds the (S_blk, n_kv, M, head_dim) gather
 FULL_ATTENTION = "full_attention"
+DEFAULT_ADAPTIVE_KV_THRESHOLD = 4096  # prompt + max_tokens above this -> quantized cache[0]
+ADAPTIVE_KV_MODE = "auto"
+
+KVBits = int | Literal["auto"] | None
 
 QuantTuple = tuple[mx.array, mx.array, mx.array]
 
@@ -53,12 +61,16 @@ class SparseKVStats:
     sparse_prefill_calls: int = 0
     dense_within_budget_calls: int = 0
     dense_fallback_over_budget_calls: int = 0
+    adaptive_bf16_requests: int = 0  # make_adaptive_kv_cache -> BF16 cache
+    adaptive_quant_requests: int = 0  # make_adaptive_kv_cache -> quantized cache[0]
 
     def reset(self) -> None:
         self.sparse_decode_calls = 0
         self.sparse_prefill_calls = 0
         self.dense_within_budget_calls = 0
         self.dense_fallback_over_budget_calls = 0
+        self.adaptive_bf16_requests = 0
+        self.adaptive_quant_requests = 0
 
     def as_dict(self) -> dict[str, int]:
         return asdict(self)
@@ -67,10 +79,52 @@ class SparseKVStats:
 def validate_kv_quant_config(kv_bits: int, kv_group_size: int) -> None:
     if kv_bits not in SUPPORTED_KV_BITS:
         raise ValueError(f"kv_bits={kv_bits} unsupported; expected one of {SUPPORTED_KV_BITS}")
+    _validate_kv_group_size(kv_group_size)
+
+
+def _validate_kv_group_size(kv_group_size: int) -> None:
     if kv_group_size not in SUPPORTED_KV_GROUP_SIZES:
         raise ValueError(
             f"kv_group_size={kv_group_size} unsupported; expected one of {SUPPORTED_KV_GROUP_SIZES}"
         )
+
+
+def validate_kv_mode(kv_bits: KVBits, kv_group_size: int) -> None:
+    """Accepts ``None``, ``"auto"`` or a supported bit width (with a supported group size)."""
+    if kv_bits is None:
+        return
+    if kv_bits == ADAPTIVE_KV_MODE:
+        _validate_kv_group_size(kv_group_size)
+        return
+    if isinstance(kv_bits, (str, bool)):
+        raise ValueError(f"kv_bits={kv_bits!r} unsupported; expected None, 'auto', 4 or 8")
+    validate_kv_quant_config(kv_bits, kv_group_size)
+
+
+def select_adaptive_kv_bits(
+    prompt_tokens: int,
+    max_tokens: int,
+    *,
+    threshold: int = DEFAULT_ADAPTIVE_KV_THRESHOLD,
+    explicit_kv_bits: int | None = None,
+    long_kv_bits: int = 4,
+) -> int | None:
+    """Request-start KV policy: ``explicit_kv_bits`` wins; else ``long_kv_bits`` iff
+    ``prompt_tokens + max_tokens > threshold``, otherwise ``None`` (BF16)."""
+    if prompt_tokens < 0 or max_tokens < 0 or threshold < 0:
+        raise ValueError(
+            f"prompt_tokens={prompt_tokens}, max_tokens={max_tokens}, threshold={threshold} "
+            "must all be >= 0"
+        )
+    if long_kv_bits not in SUPPORTED_KV_BITS:
+        raise ValueError(f"long_kv_bits={long_kv_bits} unsupported; expected {SUPPORTED_KV_BITS}")
+    if explicit_kv_bits is not None:
+        if explicit_kv_bits not in SUPPORTED_KV_BITS:
+            raise ValueError(
+                f"explicit_kv_bits={explicit_kv_bits} unsupported; expected {SUPPORTED_KV_BITS}"
+            )
+        return explicit_kv_bits
+    return long_kv_bits if prompt_tokens + max_tokens > threshold else None
 
 
 # --------------------------------------------------------------------------------------
@@ -335,11 +389,13 @@ def make_qwen4_kv_cache(
 ) -> list[Any]:
     """``qwen4_exp`` cache list with a quantized QSA ``cache[0]`` and BF16 Indexer ``cache[1]``.
 
-    ``kv_bits=None`` -> the model's own ``make_cache()``. Cache classes default to
-    ``mlx_lm.models.cache`` (imported lazily); overrides exist for CT 109 tests.
+    ``kv_bits=None`` -> the model's original BF16 ``make_cache()`` (``model._orig_make_cache``
+    when patched, so it never returns / recurses into the bound quantized factory).
+    Cache classes default to ``mlx_lm.models.cache`` (imported lazily); overrides exist for
+    CT 109 tests.
     """
     if kv_bits is None:
-        return model.make_cache()
+        return getattr(model, "_orig_make_cache", model.make_cache)()
     validate_kv_quant_config(kv_bits, kv_group_size)
     if None in (kv_cache_cls, quant_kv_cache_cls, cache_list_cls, arrays_cache_cls):
         from mlx_lm.models import cache as c  # type: ignore[import-not-found]
@@ -365,20 +421,25 @@ def make_qwen4_kv_cache(
 def patch_sparse_quant_kv(
     model: Any,
     *,
-    kv_bits: int | None = None,
+    kv_bits: KVBits = None,
     kv_group_size: int = DEFAULT_KV_GROUP_SIZE,
     cache_classes: Mapping[str, Any] | None = None,
 ) -> SparseKVStats | None:
-    """Wrap every ``full_attention`` ``self_attn`` and bind ``model.make_cache`` (opt-in).
+    """Wrap every ``full_attention`` ``self_attn`` (opt-in).
 
-    ``kv_bits=None`` returns ``None`` without touching ``model``. Otherwise
-    ``mlx_lm.generate.stream_generate`` picks up the quantized ``CacheList`` via
-    ``model.make_cache`` (mlx-lm's ``kv_bits`` is a silent no-op on ``CacheList``).
+    * ``kv_bits=None``: returns ``None`` without touching ``model``.
+    * ``kv_bits in (4, 8)``: also binds ``model.make_cache`` to the quantized factory, so
+      ``mlx_lm.generate.stream_generate`` picks up the quantized ``CacheList`` (mlx-lm's own
+      ``kv_bits`` is a silent no-op on ``CacheList``).
+    * ``kv_bits="auto"``: ``model.make_cache`` stays the BF16 factory (default calls keep
+      the zero-overhead passthrough); use ``make_adaptive_kv_cache(...)`` per request.
+
+    Both patched modes keep the original factory as ``model._orig_make_cache``.
     ``cache_classes`` forwards ``*_cls`` overrides to ``make_qwen4_kv_cache`` (tests).
     """
     if kv_bits is None:
         return None
-    validate_kv_quant_config(kv_bits, kv_group_size)
+    validate_kv_mode(kv_bits, kv_group_size)
     if get_sparse_kv_stats(model) is not None:
         raise RuntimeError("model already patched with SparseQuantizedAttention")
     stats = SparseKVStats()
@@ -389,16 +450,71 @@ def patch_sparse_quant_kv(
             patched += 1
     if patched == 0:
         raise RuntimeError("no full_attention layers found to patch")
-    model.make_cache = partial(
-        make_qwen4_kv_cache,
-        model,
-        kv_bits=kv_bits,
-        kv_group_size=kv_group_size,
-        **dict(cache_classes or {}),
-    )
+    model._orig_make_cache = model.make_cache
+    if kv_bits != ADAPTIVE_KV_MODE:
+        model.make_cache = partial(
+            make_qwen4_kv_cache,
+            model,
+            kv_bits=kv_bits,
+            kv_group_size=kv_group_size,
+            **dict(cache_classes or {}),
+        )
     model._sparse_kv_stats = stats
+    model._sparse_kv_group_size = kv_group_size
+    model._sparse_kv_cache_classes = dict(cache_classes or {})
     return stats
 
 
 def get_sparse_kv_stats(model: Any) -> SparseKVStats | None:
     return getattr(model, "_sparse_kv_stats", None)
+
+
+def _has_sparse_attention(model: Any) -> bool:
+    return any(
+        isinstance(getattr(layer, "self_attn", None), SparseQuantizedAttention)
+        for layer in model.layers
+    )
+
+
+def make_adaptive_kv_cache(
+    model: Any,
+    *,
+    prompt_tokens: int,
+    max_tokens: int,
+    threshold: int = DEFAULT_ADAPTIVE_KV_THRESHOLD,
+    explicit_kv_bits: int | None = None,
+    long_kv_bits: int = 4,
+    kv_group_size: int | None = None,
+) -> tuple[list[Any], int | None]:
+    """Per-request cache: BF16 (``None``) or a quantized ``cache[0]``.
+
+    Returns ``(cache, selected_kv_bits)`` (``select_adaptive_kv_bits``). A quantized cache
+    requires a patched model (``SparseQuantizedAttention``); otherwise QSA sparsity would be
+    silently lost, so that raises ``RuntimeError``.
+    """
+    selected = select_adaptive_kv_bits(
+        prompt_tokens,
+        max_tokens,
+        threshold=threshold,
+        explicit_kv_bits=explicit_kv_bits,
+        long_kv_bits=long_kv_bits,
+    )
+    stats = get_sparse_kv_stats(model)
+    if selected is None:
+        if stats is not None:
+            stats.adaptive_bf16_requests += 1
+        return make_qwen4_kv_cache(model, kv_bits=None), None
+    if stats is None or not _has_sparse_attention(model):
+        raise RuntimeError(
+            f"kv_bits={selected} selected but the model is not patched with "
+            "SparseQuantizedAttention; load it with kv_bits='auto' (or 4 / 8)"
+        )
+    stats.adaptive_quant_requests += 1
+    group_size: int = (
+        kv_group_size
+        if kv_group_size is not None
+        else getattr(model, "_sparse_kv_group_size", DEFAULT_KV_GROUP_SIZE)
+    )
+    cache_classes = dict(getattr(model, "_sparse_kv_cache_classes", None) or {})
+    caches = make_qwen4_kv_cache(model, kv_bits=selected, kv_group_size=group_size, **cache_classes)
+    return caches, selected

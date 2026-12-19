@@ -27,9 +27,11 @@ from mlx_qwen4_edge.runtime.kv_quant import (
     gather_dequantize_kv_1d,
     gather_dequantize_kv_prefill_block,
     get_sparse_kv_stats,
+    make_adaptive_kv_cache,
     make_qwen4_kv_cache,
     patch_sparse_quant_kv,
     sanitize_sparse_indices,
+    select_adaptive_kv_bits,
 )
 
 HIDDEN, N_HEADS, N_KV, HEAD_DIM, GS = 64, 16, 2, 128, 64
@@ -358,6 +360,8 @@ def test_within_budget_uses_dense_quantized_path() -> None:
         "sparse_prefill_calls": 0,
         "dense_within_budget_calls": 1,
         "dense_fallback_over_budget_calls": 0,
+        "adaptive_bf16_requests": 0,
+        "adaptive_quant_requests": 0,
     }
     assert attn.direct_calls == 0
 
@@ -502,10 +506,144 @@ def test_invalid_kv_config_rejected(bits: int, gs: int) -> None:
 
 
 def test_stats_reset_and_as_dict() -> None:
-    s = SparseKVStats(1, 2, 3, 4)
+    s = SparseKVStats(1, 2, 3, 4, 5, 6)
     assert s.as_dict()["dense_fallback_over_budget_calls"] == 4
+    assert s.as_dict()["adaptive_bf16_requests"] == 5
+    assert s.as_dict()["adaptive_quant_requests"] == 6
     s.reset()
     assert set(s.as_dict().values()) == {0}
+
+
+# --------------------------------------------------------------------------------------
+# P3-1 adaptive Sparse KV policy (request-start decision, no mid-generation conversion)
+# --------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("prompt", "max_tokens", "expected"),
+    [(0, 0, None), (4000, 96, None), (4000, 97, 4), (4096, 0, None), (4097, 0, 4), (1, 4096, 4)],
+)
+def test_select_adaptive_kv_bits_boundary(prompt: int, max_tokens: int, expected: Any) -> None:
+    assert kv_quant.DEFAULT_ADAPTIVE_KV_THRESHOLD == 4096
+    assert select_adaptive_kv_bits(prompt, max_tokens) == expected
+
+
+def test_select_adaptive_kv_bits_overrides_and_validation() -> None:
+    assert select_adaptive_kv_bits(10, 10, explicit_kv_bits=8) == 8  # explicit beats short
+    assert select_adaptive_kv_bits(9000, 10, explicit_kv_bits=8) == 8
+    assert select_adaptive_kv_bits(9000, 10, long_kv_bits=8) == 8
+    assert select_adaptive_kv_bits(100, 1, threshold=100) == 4
+    assert select_adaptive_kv_bits(100, 0, threshold=100) is None
+    assert select_adaptive_kv_bits(0, 1, threshold=0) == 4
+    for kwargs in (
+        {"prompt_tokens": -1, "max_tokens": 0},
+        {"prompt_tokens": 0, "max_tokens": -1},
+        {"prompt_tokens": 0, "max_tokens": 0, "threshold": -1},
+        {"prompt_tokens": 0, "max_tokens": 0, "explicit_kv_bits": 3},
+        {"prompt_tokens": 0, "max_tokens": 0, "long_kv_bits": 2},
+    ):
+        with pytest.raises(ValueError):
+            select_adaptive_kv_bits(**kwargs)
+
+
+class BF16MockModel(MockModel):
+    """``make_cache`` returns a real (mock) BF16 ``CacheList`` for the QSA layer."""
+
+    def make_cache(self) -> list[Any]:
+        self.original_make_cache_calls += 1
+        return [
+            MockArraysCache(2),
+            MockArraysCache(4),
+            MockCacheList(MockKVCache(), MockKVCache()),
+            MockArraysCache(2),
+        ]
+
+
+def test_patch_auto_wraps_but_keeps_bf16_make_cache() -> None:
+    model = BF16MockModel()
+    base = model.layers[2].self_attn
+    stats = patch_sparse_quant_kv(model, kv_bits="auto", cache_classes=CACHE_CLASSES)
+    assert stats is not None and get_sparse_kv_stats(model) is stats
+    wrapped = model.layers[2].self_attn
+    assert isinstance(wrapped, SparseQuantizedAttention) and wrapped.base is base
+    assert "make_cache" not in vars(model)  # default factory untouched (BF16)
+    orig: Any = model._orig_make_cache
+    assert len(orig()) == 4 and model.original_make_cache_calls == 1
+    assert (model._sparse_kv_group_size, model._sparse_kv_cache_classes) == (64, CACHE_CLASSES)
+    caches = model.make_cache()
+    assert not hasattr(caches[2][0], "bits")
+    with pytest.raises(RuntimeError, match="already patched"):
+        patch_sparse_quant_kv(model, kv_bits="auto")
+
+
+@pytest.mark.parametrize("bad", ["fast", "4", True])
+def test_patch_rejects_unknown_kv_mode(bad: Any) -> None:
+    with pytest.raises(ValueError):
+        patch_sparse_quant_kv(MockModel(), kv_bits=bad)
+    with pytest.raises(ValueError, match="kv_group_size"):
+        patch_sparse_quant_kv(MockModel(), kv_bits="auto", kv_group_size=48)
+
+
+def test_make_qwen4_kv_cache_none_after_fixed_patch_never_recurses() -> None:
+    model = MockModel()
+    patch_sparse_quant_kv(model, kv_bits=4, cache_classes=CACHE_CLASSES)
+    assert model.make_cache()[2][0].bits == 4  # bound quantized factory (P2-2 unchanged)
+    assert model.original_make_cache_calls == 0
+    assert make_qwen4_kv_cache(model, kv_bits=None) == ["bf16-cache"]
+    assert model.original_make_cache_calls == 1
+
+
+def test_make_adaptive_kv_cache_short_vs_long_and_counters() -> None:
+    model = BF16MockModel()
+    stats = patch_sparse_quant_kv(model, kv_bits="auto", cache_classes=CACHE_CLASSES)
+    assert stats is not None
+    short, sel = make_adaptive_kv_cache(model, prompt_tokens=4000, max_tokens=96)
+    assert sel is None and not hasattr(short[2][0], "bits")
+    long, sel = make_adaptive_kv_cache(model, prompt_tokens=4000, max_tokens=97)
+    assert sel == 4 and (long[2][0].bits, long[2][0].group_size) == (4, 64)
+    assert not hasattr(long[2][1], "bits")  # Indexer stays BF16
+    forced, sel = make_adaptive_kv_cache(
+        model, prompt_tokens=1, max_tokens=1, explicit_kv_bits=8, kv_group_size=32
+    )
+    assert sel == 8 and (forced[2][0].bits, forced[2][0].group_size) == (8, 32)
+    assert (stats.adaptive_bf16_requests, stats.adaptive_quant_requests) == (1, 2)
+    assert model.original_make_cache_calls == 1
+
+
+def test_make_adaptive_kv_cache_requires_patch_for_quant() -> None:
+    model = BF16MockModel()
+    caches, sel = make_adaptive_kv_cache(model, prompt_tokens=10, max_tokens=10)
+    assert sel is None and len(caches) == 4  # unpatched + short: plain BF16, no stats
+    with pytest.raises(RuntimeError, match="not patched"):
+        make_adaptive_kv_cache(model, prompt_tokens=5000, max_tokens=10)
+
+
+def test_auto_bf16_passthrough_vs_quantized_sparse_activation() -> None:
+    mx.random.seed(3)
+    model = BF16MockModel()
+    stats = patch_sparse_quant_kv(model, kv_bits="auto", cache_classes=CACHE_CLASSES)
+    assert stats is not None
+    wrapped = model.layers[2].self_attn
+    assert isinstance(wrapped, SparseQuantizedAttention)
+    attn = wrapped.base
+    mx.eval(attn.parameters())
+
+    # Short request -> BF16 cache[0]: forwarded to the base attention, zero sparse counters.
+    short, _ = make_adaptive_kv_cache(model, prompt_tokens=10, max_tokens=10)
+    x = mx.random.normal((1, 4, HIDDEN))
+    assert mx.array_equal(wrapped(x, mask="causal", cache=short[2]), x * 2.0).item()
+    assert attn.direct_calls == 1
+    assert stats.sparse_decode_calls == stats.dense_within_budget_calls == 0
+
+    # Long request -> 4-bit cache[0]: QSA wrapper paths, never the base attention.
+    long, _ = make_adaptive_kv_cache(model, prompt_tokens=8000, max_tokens=512)
+    mx.eval(wrapped(mx.random.normal((1, 60, HIDDEN)), mask="causal", cache=long[2]))
+    attn.indexer.selection = _random_selection(1, 1, 16, 61, seed=8)
+    out = wrapped(mx.random.normal((1, 1, HIDDEN)), cache=long[2])
+    mx.eval(out)
+    assert out.shape == (1, 1, HIDDEN)
+    assert attn.direct_calls == 1
+    assert stats.dense_within_budget_calls == 1 and stats.sparse_decode_calls == 1
+    assert stats.dense_fallback_over_budget_calls == 0
+    assert (stats.adaptive_bf16_requests, stats.adaptive_quant_requests) == (1, 1)
 
 
 # --------------------------------------------------------------------------------------
@@ -564,6 +702,12 @@ def test_load_qwen4_model_kv_bits_is_opt_in_and_validated_early(tmp_path: Any) -
         load_qwen4_model(tmp_path, kv_bits=3)
     with pytest.raises(ValueError, match="kv_group_size"):
         load_qwen4_model(tmp_path, kv_bits=4, kv_group_size=16)
+    # P3-1: "auto" is accepted by the signature and validated just as early.
+    assert "Literal['auto']" in str(params["kv_bits"].annotation)
+    with pytest.raises(ValueError, match="kv_group_size"):
+        load_qwen4_model(tmp_path, kv_bits="auto", kv_group_size=16)
+    with pytest.raises(ValueError, match="kv_bits"):
+        load_qwen4_model(tmp_path, kv_bits="fast")  # type: ignore[arg-type]
     for name in (
         "SparseKVStats",
         "SparseQuantizedAttention",
@@ -572,5 +716,7 @@ def test_load_qwen4_model_kv_bits_is_opt_in_and_validated_early(tmp_path: Any) -
         "get_sparse_kv_stats",
         "make_qwen4_kv_cache",
         "patch_sparse_quant_kv",
+        "make_adaptive_kv_cache",
+        "select_adaptive_kv_bits",
     ):
         assert name in runtime.__all__ and hasattr(runtime, name)
