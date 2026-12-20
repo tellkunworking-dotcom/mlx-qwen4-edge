@@ -4,7 +4,9 @@
 P0-2 GPTQ), ``allocate`` (P0-4 MCKP mixed-bit allocation, CT 109),
 ``calibrate`` (P0-2/P0-4 Hessian + MoE activity collection, Mac),
 ``eval-ref`` / ``eval-compare`` (ADR-001 two-pass evaluation, Mac) and
-``serve`` (P3-1 OpenAI-compatible local server, Mac).
+``serve`` (P3-1 OpenAI-compatible local server, Mac; ``--adapter`` P3-3 LoRA),
+``build-rlvr-pool`` (P3-3 leak-verified training pool) and
+``rlvr-train`` (P3-3 single-Mac GRPO LoRA training, Mac).
 """
 
 from __future__ import annotations
@@ -422,6 +424,134 @@ def _add_serve_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
     p.set_defaults(func=_cmd_serve)
 
 
+DEFAULT_HOLDOUT_FILE = Path("models/eval_downstream/prompts_600.jsonl")
+DEFAULT_CALIB_FILE = Path("models/calib/p0-2-calib-128k.jsonl")
+
+
+def parse_rollout_kv_bits(value: str) -> int | None:
+    """``--rollout-kv-bits``: ``none`` -> BF16 rollout cache, ``4`` / ``8`` -> QSA KV."""
+    parsed = parse_kv_bits(value)
+    if parsed == "auto":
+        raise argparse.ArgumentTypeError("--rollout-kv-bits takes none, 4 or 8")
+    return parsed  # type: ignore[return-value]
+
+
+def _cmd_build_rlvr_pool(args: argparse.Namespace) -> int:
+    from mlx_qwen4_edge.training.rlvr_data import (
+        build_rlvr_pool,
+        fetch_rlvr_raw_datasets,
+        save_rlvr_pool,
+    )
+
+    gsm8k, jcqa = args.gsm8k_train, args.jcqa_train
+    if gsm8k is None or jcqa is None:
+        raw = fetch_rlvr_raw_datasets(args.download_dir)
+        gsm8k, jcqa = gsm8k or raw["gsm8k"], jcqa or raw["jcqa"]
+    items, summary = build_rlvr_pool(
+        gsm8k,
+        jcqa,
+        holdout_path=args.holdout_file,
+        calib_path=args.calib_file,
+        gsm8k_ratio=args.gsm8k_ratio,
+        seed=args.seed,
+        max_items=args.max_items,
+    )
+    out = save_rlvr_pool(items, args.out_jsonl)
+    summary_path = out.with_name(out.stem + ".summary.json")
+    atomic_write_text(summary_path, json.dumps(summary, indent=2))  # ASCII: locale-safe
+    print(json.dumps({"pool": str(out), "summary": str(summary_path), **summary}, indent=2))
+    return 0
+
+
+def _cmd_rlvr_train(args: argparse.Namespace) -> int:
+    from mlx_qwen4_edge.runtime.qwen4_loader import load_qwen4_model, load_qwen4_tokenizer
+    from mlx_qwen4_edge.training.grpo import GRPOConfig, run_grpo_training
+    from mlx_qwen4_edge.training.lora import LoRAConfig, attach_qwen4_lora, load_lora_adapters
+    from mlx_qwen4_edge.training.rlvr_data import assert_zero_leak, load_rlvr_pool
+
+    config = GRPOConfig(
+        group_size=args.group_size,
+        lr=args.lr,
+        beta_kl=args.beta_kl,
+        std_floor=args.std_floor,
+        min_reward_std=args.min_reward_std,
+        max_grad_norm=args.max_grad_norm,
+        target_updates=args.target_updates,
+        max_prompts=args.max_prompts,
+        save_every=args.save_every,
+        rollout_kv_bits=args.rollout_kv_bits,
+    )
+    lora_config = LoRAConfig(rank=args.lora_rank, alpha=args.lora_alpha)
+    pool = load_rlvr_pool(args.pool_jsonl)
+    # Leak gate BEFORE the 35B load (run_grpo_training re-checks before the first rollout)
+    assert_zero_leak(pool, holdout_path=args.holdout_file, calib_path=args.calib_file)
+    limit = int(args.wired_limit_gib * GIB) if args.wired_limit_gib is not None else None
+    with wired_memory_limit(limit):
+        # "auto": QSA wrappers in place, BF16 default cache; rollouts pick 4-bit explicitly
+        kv_mode = "auto" if config.rollout_kv_bits is not None else None
+        model, meta = load_qwen4_model(args.model_dir, rotated=args.rotated, kv_bits=kv_mode)
+        tokenizer = load_qwen4_tokenizer(args.tokenizer or args.model_dir)
+        attach_qwen4_lora(model, lora_config)
+        if args.resume_adapter is not None:
+            load_lora_adapters(model, args.resume_adapter)
+        summary = run_grpo_training(
+            model,
+            tokenizer,
+            pool,
+            args.out_dir,
+            config=config,
+            lora_config=lora_config,
+            holdout_path=args.holdout_file,
+            calib_path=args.calib_file,
+        )
+    print(json.dumps({"load_meta": meta, **summary}, indent=2, default=str))
+    return 0
+
+
+def _add_rlvr_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p = sub.add_parser(
+        "build-rlvr-pool", help="P3-3 leak-verified GSM8K/JCQA train pool (downloads if needed)"
+    )
+    p.add_argument("out_jsonl", type=Path)
+    p.add_argument("--gsm8k-train", type=Path, help="openai/gsm8k train JSONL")
+    p.add_argument("--jcqa-train", type=Path, help="JGLUE jcommonsenseqa-v1.3 train JSON(L)")
+    p.add_argument("--holdout-file", type=Path, default=DEFAULT_HOLDOUT_FILE)
+    p.add_argument("--calib-file", type=Path, default=DEFAULT_CALIB_FILE)
+    p.add_argument("--download-dir", type=Path, default=Path("models/rlvr_raw"))
+    p.add_argument("--gsm8k-ratio", type=float, default=0.70)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--max-items", type=int)
+    p.set_defaults(func=_cmd_build_rlvr_pool)
+
+    p = sub.add_parser("rlvr-train", help="P3-3 single-Mac GRPO LoRA training on E3b (Mac)")
+    p.add_argument("model_dir", type=Path)
+    p.add_argument("pool_jsonl", type=Path)
+    p.add_argument("out_dir", type=Path)
+    p.add_argument("--holdout-file", type=Path, default=DEFAULT_HOLDOUT_FILE)
+    p.add_argument("--calib-file", type=Path, default=DEFAULT_CALIB_FILE)
+    p.add_argument("--target-updates", type=int, default=64)
+    p.add_argument("--max-prompts", type=int)
+    p.add_argument("--group-size", type=int, default=4)
+    p.add_argument("--lr", type=float, default=5e-6)
+    p.add_argument("--beta-kl", type=float, default=0.04)
+    p.add_argument("--std-floor", type=float, default=0.25)
+    p.add_argument("--min-reward-std", type=float, default=0.05)
+    p.add_argument("--max-grad-norm", type=float, default=1.0)
+    p.add_argument("--save-every", type=int, default=16)
+    p.add_argument("--lora-rank", type=int, default=8)
+    p.add_argument("--lora-alpha", type=float, default=16.0)
+    p.add_argument("--rollout-kv-bits", type=parse_rollout_kv_bits, default=4)
+    p.add_argument(
+        "--rotated", action="store_true", help="WHT-converted checkpoint (RotatedSwitchGLU)"
+    )
+    p.add_argument("--tokenizer", type=Path, help="tokenizer dir (default: model_dir)")
+    p.add_argument(
+        "--wired-limit-gib", type=float, help="mx.set_wired_limit (default: system limit)"
+    )
+    p.add_argument("--resume-adapter", type=Path, help="continue from an adapter .safetensors")
+    p.set_defaults(func=_cmd_rlvr_train)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mlx-qwen4-edge")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -505,6 +635,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_eval_compare)
 
     _add_serve_parser(sub)
+    _add_rlvr_parsers(sub)
     return parser
 
 
