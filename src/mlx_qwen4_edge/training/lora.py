@@ -239,12 +239,126 @@ def _lora_delta_f32(m: FrozenLoRALinear) -> mx.array:
     return m.scale * (b.T @ a.T)
 
 
-def _merge_quantized(base: nn.QuantizedLinear, delta: mx.array) -> None:
-    """Re-quantize ``dequant(W) + delta`` in place with FP32 input (Gate 1 Guard 1).
+_U32_SHIFTS = (8, 16, 24)
 
-    The FP32 sum goes **directly** into ``mx.quantize`` (a BF16 intermediate would add a
-    7-mantissa-bit rounding before the 8-bit grid); only the resulting scales / biases are
-    cast back to their original dtypes, so the footprint is unchanged (no FP32 bloat).
+
+def _pack_u8x4(q: mx.array) -> mx.array:
+    """Pack ``[..., 4]`` uint32 8-bit codes little-endian into one ``uint32`` word."""
+    s8, s16, s24 = (mx.array(s, dtype=mx.uint32) for s in _U32_SHIFTS)
+    return q[..., 0] | (q[..., 1] << s8) | (q[..., 2] << s16) | (q[..., 3] << s24)
+
+
+def _quantize_8bit_aligned_sb(
+    target_f32: mx.array,
+    s_dtype: mx.Dtype,
+    b_dtype: mx.Dtype,
+    group_size: int,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Quantize FP32 weights onto pre-cast ``s_dtype``/``b_dtype`` scales & biases.
+
+    Avoids the post-hoc BF16 scale truncation drift caused by ``mx.quantize(f32)``
+    followed by ``scales.astype(bfloat16)``: scales/biases are rounded to their storage
+    dtypes FIRST (with a +1/128 ULP bump only where ``b + 255*s < w_max`` so maxima do
+    not clip), and FP32 values are then quantized directly onto that exact grid.
+    """
+    out_dim, in_dim = target_f32.shape
+    n_groups = in_dim // group_size
+    t_g = target_f32.reshape(out_dim, n_groups, group_size)
+    w_min = mx.min(t_g, axis=-1)
+    w_max = mx.max(t_g, axis=-1)
+    qb_out = w_min.astype(b_dtype)
+    b_f32 = qb_out.astype(mx.float32)
+    span = mx.maximum(w_max - b_f32, 0.0)
+    raw_s = span / 255.0
+    qs_out = raw_s.astype(s_dtype)
+    s_f32 = qs_out.astype(mx.float32)
+    need_bump = (b_f32 + 255.0 * s_f32) < w_max
+    qs_out = mx.where(need_bump, (raw_s * (1.0 + 1.0 / 128.0)).astype(s_dtype), qs_out)
+    s_col = qs_out.astype(mx.float32)[..., None]
+    b_col = b_f32[..., None]
+    nonzero = s_col != 0.0  # MLX scales may be negative: never test ``> 0``
+    safe_s = mx.where(nonzero, s_col, mx.array(1.0, dtype=mx.float32))
+    q = mx.where(
+        nonzero,
+        mx.clip(mx.round((t_g - b_col) / safe_s), 0.0, 255.0),
+        mx.array(0.0, dtype=mx.float32),
+    ).astype(mx.uint32)
+    w_pack = _pack_u8x4(q.reshape(out_dim, in_dim // 4, 4))
+    return w_pack, qs_out, qb_out
+
+
+def _merge_quantized_8bit_grid_preserving(
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    delta: mx.array,
+    group_size: int,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Grid-preserving 8-bit LoRA merge: bit-exact at ``delta == 0``, aligned fallback on overflow.
+
+    For groups where ``q_unpack + round(delta / s)`` stays in ``[0, 255]`` (and ``s != 0``
+    whenever ``delta != 0``), original ``scales``/``biases`` are preserved untouched so
+    zero-update merges incur 0.0 KL and small RL deltas avoid re-gridding noise.
+    Overflowing groups fall back per-group to ``_quantize_8bit_aligned_sb``.
+    """
+    s_dtype, b_dtype = scales.dtype, biases.dtype
+    out_dim, packed_in = weight.shape
+    in_dim = packed_in * 4
+    n_groups = in_dim // group_size
+    mask = mx.array(0xFF, dtype=mx.uint32)
+    s8, s16, s24 = (mx.array(s, dtype=mx.uint32) for s in _U32_SHIFTS)
+    q_unpack = mx.stack(
+        [
+            weight & mask,
+            (weight >> s8) & mask,
+            (weight >> s16) & mask,
+            (weight >> s24) & mask,
+        ],
+        axis=-1,
+    ).reshape(out_dim, n_groups, group_size)
+    s_g = scales.astype(mx.float32)[..., None]
+    delta_g = delta.astype(mx.float32).reshape(out_dim, n_groups, group_size)
+    nonzero_s = s_g != 0.0  # MLX scales may be negative: never test ``> 0``
+    safe_s = mx.where(nonzero_s, s_g, mx.array(1.0, dtype=mx.float32))
+    dq = mx.where(nonzero_s, mx.round(delta_g / safe_s), mx.array(0.0, dtype=mx.float32))
+    q_cand = q_unpack.astype(mx.float32) + dq
+    overflow = mx.any(
+        (q_cand < 0.0) | (q_cand > 255.0) | ((~nonzero_s) & (delta_g != 0.0)),
+        axis=-1,
+    )
+    q_keep = mx.clip(q_cand, 0.0, 255.0).astype(mx.uint32).reshape(out_dim, packed_in, 4)
+    w_keep = _pack_u8x4(q_keep)
+    del q_unpack, delta_g, dq, q_cand, q_keep
+    if not bool(mx.any(overflow).item()):
+        return w_keep, scales, biases
+    w_f32 = mx.dequantize(
+        weight,
+        scales.astype(mx.float32),
+        biases.astype(mx.float32),
+        group_size=group_size,
+        bits=8,
+    ).astype(mx.float32)
+    qw_fb, qs_fb, qb_fb = _quantize_8bit_aligned_sb(
+        w_f32 + delta.astype(mx.float32), s_dtype, b_dtype, group_size=group_size
+    )
+    ov_pack = mx.repeat(overflow, group_size // 4, axis=-1)
+    return (
+        mx.where(ov_pack, qw_fb, w_keep),
+        mx.where(overflow, qs_fb, scales),
+        mx.where(overflow, qb_fb, biases),
+    )
+
+
+def _merge_quantized(base: nn.QuantizedLinear, delta: mx.array) -> None:
+    """Merge the FP32 LoRA ``delta`` into an affine ``QuantizedLinear`` in place.
+
+    * ``bits == 8`` (E3b targets): grid-preserving integer merge on the unpacked codes
+      (bit-exact at ``delta == 0``; overflowing groups re-quantized onto BF16-aligned
+      scales / biases) -- Gate 2.5 Round 1 ``BLOCKER-1``.
+    * other bit widths: FP32 ``dequant(W) + delta`` goes **directly** into ``mx.quantize``
+      (Gate 1 Guard 1); scales / biases are cast back to their original dtypes.
+
+    Either way the byte footprint is unchanged (no FP32 scale / bias bloat).
     """
     mode = getattr(base, "mode", "affine")
     if mode != "affine":
@@ -253,19 +367,25 @@ def _merge_quantized(base: nn.QuantizedLinear, delta: mx.array) -> None:
     scales: mx.array = base["scales"]
     biases: mx.array = base["biases"]
     s_dtype, b_dtype = scales.dtype, biases.dtype
-    w_f32 = mx.dequantize(
-        weight,
-        scales.astype(mx.float32),
-        biases.astype(mx.float32),
-        group_size=base.group_size,
-        bits=base.bits,
-    )
-    qw, qs, qb = mx.quantize(w_f32 + delta, group_size=base.group_size, bits=base.bits)
+    if base.bits == 8 and base.group_size % 4 == 0:
+        qw, qs, qb = _merge_quantized_8bit_grid_preserving(
+            weight, scales, biases, delta, base.group_size
+        )
+    else:
+        w_f32 = mx.dequantize(
+            weight,
+            scales.astype(mx.float32),
+            biases.astype(mx.float32),
+            group_size=base.group_size,
+            bits=base.bits,
+        )
+        qw, qs, qb = mx.quantize(w_f32 + delta, group_size=base.group_size, bits=base.bits)
+        del w_f32
     base.weight = qw
     base.scales = qs.astype(s_dtype)
     base.biases = qb.astype(b_dtype)
     mx.eval(base.weight, base.scales, base.biases)  # bound the live FP32 temporaries
-    del w_f32, qw, qs, qb
+    del qw, qs, qb
 
 
 def merge_lora_into_quantized(model: nn.Module) -> dict[str, Any]:

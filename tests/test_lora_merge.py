@@ -38,6 +38,22 @@ def q8(d_in: int, d_out: int) -> nn.QuantizedLinear:
     return q
 
 
+def q8_mixed(d_in: int, d_out: int) -> nn.QuantizedLinear:
+    """``q8`` with row 0 forced to an exact zero scale (MLX itself writes ``-1e-7``).
+
+    Real MLX 8-bit groups already mix negative (``bias = w_max``) and positive scales.
+    """
+    q = q8(d_in, d_out)
+    row0 = (mx.arange(d_out) == 0)[:, None]
+    q.scales = mx.where(row0, mx.array(0.0, dtype=mx.bfloat16), q["scales"])
+    q.biases = mx.where(row0, mx.array(0.03125, dtype=mx.bfloat16), q["biases"])
+    mx.eval(q.parameters())
+    s = q["scales"]
+    assert bool(mx.any(s < 0).item()) and bool(mx.any(s > 0).item())
+    assert bool(mx.all(s[0] == 0).item())
+    return q
+
+
 class Holder(nn.Module):
     def __init__(self, proj: nn.Module) -> None:
         super().__init__()
@@ -68,9 +84,11 @@ def wrap(base: nn.Module, b_std: float, seed: int = 0) -> Holder:
 # Single-module merges
 # --------------------------------------------------------------------------------------
 def test_zero_lora_merge_keeps_bf16_layout_and_bytes() -> None:
+    """Gate 2.5 R1 BLOCKER-1: a zero-update merge is bit-exact (E3b KL 0.087 -> 0.0)."""
     mx.random.seed(0)
-    base = q8(256, 192)
+    base = q8_mixed(256, 192)  # negative, positive AND zero scales
     before_bytes = qbytes(base)
+    orig_w, orig_s, orig_b = base["weight"], base["scales"], base["biases"]
     holder = wrap(base, 0.0)
     x = mx.random.normal((4, 256))
     with mx.stream(mx.cpu):
@@ -88,7 +106,51 @@ def test_zero_lora_merge_keeps_bf16_layout_and_bytes() -> None:
     assert merged["scales"].dtype == mx.bfloat16 and merged["biases"].dtype == mx.bfloat16
     assert merged["weight"].dtype == mx.uint32 and (merged.bits, merged.group_size) == (8, 64)
     assert qbytes(merged) == before_bytes  # zero FP32 scale / bias bloat
-    assert rel_max(y_merged, y_unmerged) < 5e-3
+    assert mx.array_equal(merged["weight"], orig_w)
+    assert mx.array_equal(merged["scales"], orig_s)
+    assert mx.array_equal(merged["biases"], orig_b)
+    assert float(np.array(mx.max(mx.abs(y_merged - y_unmerged)))) == 0.0
+
+
+def test_overflow_fallback_and_zero_scale_row_with_nonzero_delta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Large deltas overflow [0, 255] -> per-group BF16-aligned re-quantization fallback."""
+    mx.random.seed(3)
+    base = q8_mixed(256, 192)
+    before_bytes = qbytes(base)
+    orig_s = base["scales"]
+    w_before = deq_f32(base)
+    holder = wrap(base, 0.2, seed=3)
+    wrapper: Any = holder.proj
+    target = w_before + wrapper.scale * (
+        wrapper.lora_b.astype(F32).T @ wrapper.lora_a.astype(F32).T
+    )
+    calls: list[int] = []
+    real_fb = lora_mod._quantize_8bit_aligned_sb
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return real_fb(*args, **kwargs)
+
+    monkeypatch.setattr(lora_mod, "_quantize_8bit_aligned_sb", spy)
+    x = mx.random.normal((4, 256))
+    with mx.stream(mx.cpu):
+        y_unmerged = holder.proj(x)
+        merge_lora_into_quantized(holder)
+        y_merged = holder.proj(x)
+    merged = holder.proj
+    assert calls == [1]  # overflow really took the fallback path
+    assert merged["scales"].dtype == mx.bfloat16 and merged["biases"].dtype == mx.bfloat16
+    assert qbytes(merged) == before_bytes
+    assert bool(mx.all(merged["scales"][0] != 0).item())  # zero-scale row re-gridded
+    assert not bool(mx.array_equal(merged["scales"], orig_s))
+    w_merged = deq_f32(merged)
+    assert bool(mx.all(mx.isfinite(w_merged)).item())
+    assert bool(mx.all(mx.isfinite(y_merged)).item())
+    rel_l2 = float(np.array(mx.linalg.norm(w_merged - target) / mx.linalg.norm(target)))
+    assert rel_l2 < 1e-2
+    assert rel_max(y_merged, y_unmerged) < 1e-2
 
 
 def test_nonzero_lora_merge_matches_unmerged_output() -> None:
@@ -114,7 +176,7 @@ def test_nonzero_lora_merge_matches_unmerged_output() -> None:
 
 
 def test_merge_quantizes_fp32_directly(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Gate 1 Guard 1: ``mx.quantize`` sees the FP32 sum (no BF16 intermediate cast)."""
+    """Gate 1 Guard 1 (non-8-bit fallback) + grid-preserving 8-bit path (Gate 2.5 R1)."""
     seen: list[Any] = []
     real_quantize = mx.quantize
 
@@ -122,10 +184,41 @@ def test_merge_quantizes_fp32_directly(monkeypatch: pytest.MonkeyPatch) -> None:
         seen.append((w.dtype, kwargs.get("group_size"), kwargs.get("bits")))
         return real_quantize(w, *args, **kwargs)
 
-    holder = wrap(q8(128, 64), 1e-3)
+    # bits=4: FP32 sum goes straight into mx.quantize (no BF16 intermediate cast).
+    q4 = nn.QuantizedLinear.from_linear(nn.Linear(128, 64, bias=False), GROUP, 4)
+    q4.scales = q4["scales"].astype(mx.bfloat16)
+    q4.biases = q4["biases"].astype(mx.bfloat16)
+    holder4 = wrap(q4, 1e-3)
     monkeypatch.setattr(lora_mod.mx, "quantize", spy)
-    merge_lora_into_quantized(holder)
-    assert seen == [(mx.float32, 64, 8)]
+    merge_lora_into_quantized(holder4)
+    assert seen == [(mx.float32, 64, 4)]
+    assert holder4.proj["scales"].dtype == mx.bfloat16
+
+    # bits=8, delta fits the grid: integer merge, mx.quantize never called.
+    mx.random.seed(4)
+    base = q8(256, 128)
+    w_before = deq_f32(base)
+    holder8 = wrap(base, 1e-5, seed=4)
+    wrapper: Any = holder8.proj
+    target = w_before + wrapper.scale * (
+        wrapper.lora_b.astype(F32).T @ wrapper.lora_a.astype(F32).T
+    )
+    seen.clear()  # fixture construction (from_linear) also quantizes
+    merge_lora_into_quantized(holder8)
+    assert seen == []
+    err_grid = float(np.array(mx.linalg.norm(deq_f32(holder8.proj) - target)))
+
+    # Naive reference: FP32 re-quantization then post-hoc BF16 scale / bias cast.
+    nw, ns, nb = real_quantize(target, group_size=GROUP, bits=BITS)
+    naive = mx.dequantize(
+        nw,
+        ns.astype(mx.bfloat16).astype(F32),
+        nb.astype(mx.bfloat16).astype(F32),
+        group_size=GROUP,
+        bits=BITS,
+    )
+    err_naive = float(np.array(mx.linalg.norm(naive - target)))
+    assert err_grid < 0.1 * err_naive
 
 
 def test_linear_router_merge_is_exact_and_dtype_preserving() -> None:
