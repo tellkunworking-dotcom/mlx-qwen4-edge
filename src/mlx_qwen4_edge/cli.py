@@ -354,6 +354,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             default_ja_guard=args.default_ja_guard,
             ja_guard_cache_dir=args.ja_guard_cache_dir,
             wired_limit_bytes=applied,
+            adapter_path=args.adapter,
+            merge_adapter=args.merge_adapter,
         )
         server = OpenAIServer(engine, args.host, args.port, cors_origin=args.cors_origin)
         host, port = server.address
@@ -408,6 +410,15 @@ def _add_serve_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
     )
     p.add_argument("--ja-guard-cache-dir", type=Path, help="ja_guard .npz table cache dir")
     p.add_argument("--cors-origin", default="*", help="Access-Control-Allow-Origin value")
+    p.add_argument(
+        "--adapter", type=Path, help="P3-3 LoRA adapter .safetensors (rlvr-train output)"
+    )
+    p.add_argument(
+        "--no-merge-adapter",
+        dest="merge_adapter",
+        action="store_false",
+        help="keep unmerged LoRA wrappers (slower decode; default merges into the base)",
+    )
     p.set_defaults(func=_cmd_serve)
 
 

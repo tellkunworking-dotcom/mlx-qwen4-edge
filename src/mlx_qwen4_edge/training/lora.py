@@ -17,6 +17,7 @@ Zero ``mlx_lm`` imports at module level (the causal-mask helper is imported lazi
 
 from __future__ import annotations
 
+import gc
 import importlib
 import json
 import math
@@ -229,6 +230,90 @@ def load_lora_adapters(model: nn.Module, path: Path) -> dict[str, Any]:
         "config": json.loads(meta["config"]),
         "metadata": {k: v for k, v in meta.items() if k not in _RESERVED_META},
     }
+
+
+def _lora_delta_f32(m: FrozenLoRALinear) -> mx.array:
+    """FP32 ``scale * (A @ B)^T = scale * B^T A^T`` in the ``[out, in]`` weight layout."""
+    a = m.lora_a.astype(mx.float32)
+    b = m.lora_b.astype(mx.float32)
+    return m.scale * (b.T @ a.T)
+
+
+def _merge_quantized(base: nn.QuantizedLinear, delta: mx.array) -> None:
+    """Re-quantize ``dequant(W) + delta`` in place with FP32 input (Gate 1 Guard 1).
+
+    The FP32 sum goes **directly** into ``mx.quantize`` (a BF16 intermediate would add a
+    7-mantissa-bit rounding before the 8-bit grid); only the resulting scales / biases are
+    cast back to their original dtypes, so the footprint is unchanged (no FP32 bloat).
+    """
+    mode = getattr(base, "mode", "affine")
+    if mode != "affine":
+        raise ValueError(f"merge supports affine quantization only, got mode={mode!r}")
+    weight: mx.array = base["weight"]
+    scales: mx.array = base["scales"]
+    biases: mx.array = base["biases"]
+    s_dtype, b_dtype = scales.dtype, biases.dtype
+    w_f32 = mx.dequantize(
+        weight,
+        scales.astype(mx.float32),
+        biases.astype(mx.float32),
+        group_size=base.group_size,
+        bits=base.bits,
+    )
+    qw, qs, qb = mx.quantize(w_f32 + delta, group_size=base.group_size, bits=base.bits)
+    base.weight = qw
+    base.scales = qs.astype(s_dtype)
+    base.biases = qb.astype(b_dtype)
+    mx.eval(base.weight, base.scales, base.biases)  # bound the live FP32 temporaries
+    del w_f32, qw, qs, qb
+
+
+def merge_lora_into_quantized(model: nn.Module) -> dict[str, Any]:
+    """Fold every ``FrozenLoRALinear`` into its frozen base and unwrap it (in place).
+
+    Removes the per-call LoRA matmuls (E3b Decode-512: 440-tensor unmerged ``47.42`` ->
+    merged ``54.93 tok/s``). ``nn.QuantizedLinear``: FP32 dequant + delta -> direct 8-bit
+    (or base-bit) re-quantization; ``nn.Linear`` (routers): FP32 add, cast back to the
+    original weight dtype. Irreversible: keep the adapter file to undo.
+    """
+    modules = dict(model.named_modules())
+    wrappers = _lora_modules(model)
+    n_quant = n_linear = 0
+    for name, wrapper in wrappers:
+        base = wrapper.base
+        delta = _lora_delta_f32(wrapper)
+        if isinstance(base, nn.QuantizedLinear):
+            _merge_quantized(base, delta)
+            n_quant += 1
+        elif isinstance(base, nn.Linear):
+            w: mx.array = base["weight"]
+            base.weight = (w.astype(mx.float32) + delta).astype(w.dtype)
+            mx.eval(base.weight)
+            n_linear += 1
+        else:
+            raise TypeError(f"{name}: cannot merge LoRA into {type(base).__name__}")
+        parent_name, _, attr = name.rpartition(".")
+        parent = modules[parent_name] if parent_name else model
+        setattr(parent, attr, base)
+        del delta
+    mx.eval(model.parameters())
+    gc.collect()
+    mx.clear_cache()
+    return {
+        "merged_modules": n_quant + n_linear,
+        "quantized_merged": n_quant,
+        "linear_merged": n_linear,
+        "remaining_lora_wrappers": len(_lora_modules(model)),
+    }
+
+
+def read_adapter_config(path: Path) -> LoRAConfig:
+    """``LoRAConfig`` stored in an adapter file's safetensors metadata (format-checked)."""
+    loaded: Any = mx.load(str(path), return_metadata=True)
+    meta: dict[str, str] = loaded[1]
+    if meta.get("format") != ADAPTER_FORMAT:
+        raise ValueError(f"not a {ADAPTER_FORMAT} adapter file: format={meta.get('format')!r}")
+    return LoRAConfig.model_validate_json(meta["config"])
 
 
 _MASK_MODULES = ("mlx_lm.layers.attention", "mlx_lm.models.base")
