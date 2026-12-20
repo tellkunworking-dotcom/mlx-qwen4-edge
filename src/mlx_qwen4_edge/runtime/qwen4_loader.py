@@ -233,6 +233,38 @@ def patch_rotated_moe(model: nn.Module, wrap: Callable[[nn.Module], nn.Module]) 
     return patched
 
 
+def apply_lora_adapter(
+    model: nn.Module, adapter_path: Path, *, merge: bool = True
+) -> dict[str, Any]:
+    """Attach + strictly load a P3-3 LoRA adapter, then (default) merge it into the base.
+
+    The ``LoRAConfig`` (targets / rank / alpha / layers) comes from the adapter's own
+    safetensors metadata. ``merge=True`` folds every wrapper into its (quantized) base so
+    decode speed is unchanged (Gate 1 Guard 1); ``merge=False`` keeps the toggleable
+    ``FrozenLoRALinear`` wrappers (A/B evaluation, ``lora_disabled``).
+    """
+    from mlx_qwen4_edge.training.lora import (  # lazy: keeps runtime <-> training acyclic
+        attach_qwen4_lora,
+        load_lora_adapters,
+        merge_lora_into_quantized,
+        read_adapter_config,
+    )
+
+    adapter_path = Path(adapter_path)
+    cfg = read_adapter_config(adapter_path)
+    attach = attach_qwen4_lora(model, cfg)
+    loaded = load_lora_adapters(model, adapter_path)
+    info: dict[str, Any] = {
+        "adapter_path": str(adapter_path),
+        "adapter_tensors": loaded["loaded_tensors"],
+        "adapter_mib": attach["trainable_mib"],
+        "adapter_merged": merge,
+    }
+    if merge:
+        info["merge"] = merge_lora_into_quantized(model)
+    return info
+
+
 def expected_moe_layers(config: Mapping[str, Any]) -> int | None:
     text = config.get("text_config", config)
     n = text.get("num_hidden_layers", config.get("num_hidden_layers"))
@@ -267,8 +299,14 @@ def load_qwen4_model(
     fused_metal: bool = True,
     kv_bits: int | Literal["auto"] | None = None,
     kv_group_size: int = DEFAULT_KV_GROUP_SIZE,
+    adapter_path: Path | None = None,
+    merge_adapter: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     """Load a quantized Qwen4 checkpoint into ``qwen4_exp.Model`` (``strict=True``).
+
+    ``adapter_path`` (P3-3) applies a trained LoRA adapter via ``apply_lora_adapter``;
+    ``merge_adapter=True`` (default) folds it into the 8-bit / BF16 bases (zero decode
+    overhead), ``False`` keeps the wrappers. ``None`` leaves the model untouched.
 
     ``rotated=True`` swaps every layer's ``mlp.switch_mlp`` for ``RotatedSwitchGLU``
     (required for WHT-converted checkpoints such as E1; never for B0).
@@ -280,6 +318,8 @@ def load_qwen4_model(
     per-request caches with ``kv_quant.make_adaptive_kv_cache``.
     """
     validate_kv_mode(kv_bits, kv_group_size)  # fail before the 35B load
+    if adapter_path is not None and not Path(adapter_path).is_file():
+        raise FileNotFoundError(f"LoRA adapter not found: {adapter_path}")
     if require_metal and not mx.metal.is_available():
         raise RuntimeError("load_qwen4_model is Mac-only (Metal unavailable; CT 109 guard)")
     from mlx_lm.models import qwen4_exp  # type: ignore[import-not-found]
@@ -314,6 +354,10 @@ def load_qwen4_model(
     model.eval()
     # P2-2: after strict load (wrapping re-parents self_attn params); no-op for kv_bits=None
     patch_sparse_quant_kv(model, kv_bits=kv_bits, kv_group_size=kv_group_size)
+    adapter_info: dict[str, Any] = {}
+    if adapter_path is not None:  # P3-3: attach + load (+ merge) before the final eval / gc
+        adapter_info = apply_lora_adapter(model, adapter_path, merge=merge_adapter)
+        model.eval()
     mx.eval(model.parameters())
     gc.collect()
     mx.clear_cache()
@@ -328,6 +372,9 @@ def load_qwen4_model(
         "kv_bits": kv_bits,
         "kv_group_size": kv_group_size if kv_bits is not None else None,
         "sparse_kv_patched": kv_bits is not None,
+        "adapter_path": str(adapter_path) if adapter_path is not None else None,
+        "adapter_merged": bool(adapter_path is not None and merge_adapter),
+        "adapter": adapter_info or None,
         "active_mem_gib": mx.get_active_memory() / GIB,
         "peak_load_mem_gib": mx.get_peak_memory() / GIB,
         "process_rss_gib": psutil.Process().memory_info().rss / GIB,

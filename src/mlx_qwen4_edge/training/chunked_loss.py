@@ -109,14 +109,26 @@ def chunked_token_logprobs(
     return mx.concatenate(parts, axis=1)
 
 
-def compute_grpo_advantages(rewards: mx.array, *, eps: float = 1e-6) -> mx.array:
+def compute_grpo_advantages(
+    rewards: mx.array, *, eps: float = 1e-6, std_floor: float = 0.0
+) -> mx.array:
     """Group-normalised advantages ``(r - mean) / (std + eps)`` as FP32 ``[G, 1]``.
 
     Population std (``ddof = 0``); a constant-reward group yields exact zeros (no NaN).
+    ``std_floor > 0`` (P3-3 Gate 1 Guard 2) divides by ``max(std, std_floor) + eps`` so
+    near-tied groups (e.g. 4/4 correct differing only by a length bonus, ``std ~ 0.008``)
+    are not amplified to ``|A| ~ 1``; ``0.0`` (default) is the original formula.
     """
+    if std_floor < 0.0:
+        raise ValueError(f"std_floor must be >= 0, got {std_floor}")
     r = rewards.astype(mx.float32).reshape(-1)
     centred = r - r.mean()
-    return (centred / (mx.sqrt(mx.mean(centred * centred)) + eps)).reshape(-1, 1)
+    std = mx.sqrt(mx.mean(centred * centred))
+    if std_floor > 0.0:
+        denom = mx.maximum(std, mx.array(std_floor, dtype=mx.float32)) + eps
+    else:
+        denom = std + eps
+    return (centred / denom).reshape(-1, 1)
 
 
 def chunked_grpo_loss(

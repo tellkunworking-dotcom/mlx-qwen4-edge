@@ -240,10 +240,17 @@ class MLXQwen4Engine:
         wired_limit_bytes: int | None = None,
         model_loader: Callable[..., tuple[Any, dict[str, Any]]] = load_qwen4_model,
         tokenizer_loader: Callable[[Path], Any] = load_qwen4_tokenizer,
+        adapter_path: Path | None = None,
+        merge_adapter: bool = True,
     ) -> None:
         validate_kv_mode(kv_bits, kv_group_size)
         if adaptive_kv_threshold < 0:
             raise ValueError("adaptive_kv_threshold must be >= 0")
+        # P3-3 LoRA: forwarded only when set, so custom loaders without these kwargs still work
+        adapter_kwargs: dict[str, Any] = {}
+        if adapter_path is not None:
+            adapter_kwargs = {"adapter_path": Path(adapter_path), "merge_adapter": merge_adapter}
+        self.adapter_path = adapter_path
         self.model_dir = Path(model_dir)
         self.model_id = model_id or self.model_dir.name
         self.kv_bits: KVMode = kv_bits
@@ -259,6 +266,7 @@ class MLXQwen4Engine:
             fused_metal=fused_metal,
             kv_bits=kv_bits,
             kv_group_size=kv_group_size,
+            **adapter_kwargs,
         )
         self.raw_tokenizer = tokenizer_loader(tokenizer_path or self.model_dir)
         self.context_length = _context_length(self.model_dir)
@@ -312,6 +320,10 @@ class MLXQwen4Engine:
                 "kv_bits": self.kv_bits,
                 "kv_group_size": self.kv_group_size,
                 "adaptive_kv_threshold": self.adaptive_kv_threshold,
+            },
+            "adapter": {
+                "path": meta.get("adapter_path"),
+                "merged": meta.get("adapter_merged", False),
             },
         }
 
