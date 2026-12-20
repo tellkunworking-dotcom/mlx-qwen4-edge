@@ -30,6 +30,7 @@ from mlx_qwen4_edge.training import (
     save_lora_adapters,
     set_lora_enabled,
 )
+from mlx_qwen4_edge.training.lora import ADAPTER_FORMAT
 
 D, HC, V, D_MID, E = 64, 4, 96, 64, 8
 HK, HV, DK, DV = 2, 4, 32, 32
@@ -216,9 +217,9 @@ def test_attach_wraps_targets_and_freezes_base() -> None:
     assert summary["rank"] == 8 and summary["alpha"] == 16.0
     trainable = lora_items(model)
     assert all(k.endswith((".lora_a", ".lora_b")) for k in trainable)
-    assert all(a.dtype == mx.bfloat16 for a in trainable.values())
+    assert all(a.dtype == mx.float32 for a in trainable.values())
     assert summary["trainable_params"] == sum(a.size for a in trainable.values())
-    assert summary["trainable_mib"] == pytest.approx(summary["trainable_params"] * 2 / 2**20)
+    assert summary["trainable_mib"] == pytest.approx(summary["trainable_params"] * 4 / 2**20)
 
     layer0: Any = model.model.layers[0]
     qkv = layer0.linear_attn.in_proj_qkv
@@ -415,6 +416,90 @@ def test_save_load_roundtrip_bit_exact_and_strict(tmp_path: Path) -> None:
     attach_qwen4_lora(other_rank, LoRAConfig(rank=4))
     with pytest.raises(ValueError, match="shape mismatch"):
         load_lora_adapters(other_rank, path)
+
+
+def test_save_load_fp32_exact_and_legacy_bf16_compat(tmp_path: Path) -> None:
+    src = mock_model(seed=0)
+    attach_qwen4_lora(src, LoRAConfig(init_b_std=1e-2))
+    path = save_lora_adapters(src, tmp_path / "fp32.safetensors")
+    stored = mx.load(str(path))
+    assert isinstance(stored, dict) and all(a.dtype == mx.float32 for a in stored.values())
+
+    dst = mock_model(seed=0)
+    attach_qwen4_lora(dst)
+    load_lora_adapters(dst, path)
+    want, got = lora_items(src), lora_items(dst)
+    assert all(got[k].dtype == mx.float32 and mx.array_equal(got[k], want[k]) for k in want)
+
+    # legacy PR-I adapter: same format tag, BF16 tensors -> upcast into FP32 masters
+    legacy = tmp_path / "legacy_bf16.safetensors"
+    meta = {"format": ADAPTER_FORMAT, "config": LoRAConfig().model_dump_json()}
+    bf16 = {k: v.astype(mx.bfloat16) for k, v in want.items()}
+    mx.save_safetensors(str(legacy), bf16, metadata=meta)
+    old = mock_model(seed=0)
+    attach_qwen4_lora(old)
+    info = load_lora_adapters(old, legacy)
+    assert info["loaded_tensors"] == 2 * N_WRAPPED
+    up = lora_items(old)
+    assert all(up[k].dtype == mx.float32 for k in up)
+    assert all(mx.array_equal(up[k], bf16[k].astype(mx.float32)) for k in up)  # lossless
+    layer0: Any = old.model.layers[0]
+    assert layer0.linear_attn.in_proj_qkv.lora_a.dtype == mx.float32
+
+
+def test_fp32_master_bf16_forward_no_swamping_at_lr_1e5() -> None:
+    mx.random.seed(0)
+    base = nn.Linear(2048, 64, bias=False)
+    base.set_dtype(mx.bfloat16)
+    lora = FrozenLoRALinear(base, rank=8, alpha=16.0, init_b_std=1e-2)
+    assert lora.lora_a.dtype == mx.float32 and lora.lora_b.dtype == mx.float32
+    a_max = float(np.array(mx.max(mx.abs(lora.lora_a))))
+    assert a_max == pytest.approx(2048**-0.5, rel=0.05)
+    x = mx.random.normal((4, 2048)).astype(mx.bfloat16)
+    assert lora(x).dtype == mx.bfloat16  # forward stays in activation dtype
+
+    def loss_fn(m: FrozenLoRALinear, inp: mx.array) -> mx.array:
+        return mx.mean(m(inp).astype(mx.float32) ** 2)
+
+    _, grads = nn.value_and_grad(lora, loss_fn)(lora, x)
+    flat_grads = flat(grads)  # frozen ``base`` contributes an empty subtree only
+    assert set(flat_grads) == {"lora_a", "lora_b"}
+    assert all(g.dtype == mx.float32 for g in flat_grads.values())
+
+    before = lora_items(lora)
+    opt = optim.AdamW(learning_rate=1e-5)
+    opt.update(lora, grads)
+    mx.eval(lora.parameters(), opt.state)
+    for key in ("lora_a", "lora_b"):
+        after = lora[key]
+        assert after.dtype == mx.float32
+        moved = max_abs(after, before[key])
+        assert moved > 0.0 and np.isfinite(moved)
+        assert opt.state[key]["m"].dtype == mx.float32
+        assert opt.state[key]["v"].dtype == mx.float32
+    # Control: for BF16 |A| > 2^-6 (half-ULP 2^-14 ~ 6.1e-5 > first AdamW step ~3.2e-5) the
+    # same update applied to BF16 storage is fully swamped, while the FP32 master moved.
+    # (Strict ``>``: at exactly 2^-6 a step toward zero lands in the finer binade below.)
+    a0, a1 = before["lora_a"], lora["lora_a"]
+    a_bf16 = a0.astype(mx.bfloat16)
+    band = mx.abs(a_bf16) > 2.0**-6
+    assert int(np.array(mx.sum(band))) > 0
+    bf16_moved = (a_bf16 + (a1 - a0).astype(mx.bfloat16)) != a_bf16
+    assert not mx.any(band & bf16_moved).item()
+    assert mx.all(mx.where(band, a1 != a0, True)).item()
+
+
+def test_fp32_master_memory_footprint() -> None:
+    model = mock_model()
+    summary = attach_qwen4_lora(model)
+    assert summary["trainable_mib"] * 2**20 == summary["trainable_params"] * 4
+    e3b_params = 7_127_040  # 220 modules / 440 tensors at rank 8
+    fp32_mib, bf16_mib = e3b_params * 4 / 2**20, e3b_params * 2 / 2**20
+    assert fp32_mib == pytest.approx(27.19, abs=5e-3)
+    assert fp32_mib - bf16_mib == pytest.approx(13.59, abs=5e-3)  # weights delta
+    adamw_mv_delta = 2 * (fp32_mib - bf16_mib)  # m and v follow param dtype
+    assert adamw_mv_delta == pytest.approx(27.19, abs=5e-3)
+    assert (fp32_mib - bf16_mib) + adamw_mv_delta == pytest.approx(40.78, abs=5e-3)
 
 
 def test_save_guards(tmp_path: Path) -> None:

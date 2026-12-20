@@ -1,8 +1,9 @@
-"""Frozen-E3b BF16 LoRA + Probe-1-safe checkpointed forward for Qwen4 (P3-2 / Plan 003).
+"""Frozen-E3b FP32-master LoRA + Probe-1-safe checkpointed forward for Qwen4 (P3-2 / Plan 003).
 
 Default targets (``rank = 8``): 30 GDN ``linear_attn.{in_proj_qkv, out_proj}`` + 40
 ``mlp.shared_expert.{gate,up,down}_proj`` + 40 ``mlp.gate`` routers = 220 modules /
-440 tensors / ``7.13M`` params / ``13.59 MiB``. Routed experts stay frozen (Non-Goal).
+440 tensors / ``7.13M`` params / ``27.19 MiB`` (FP32 master weights, cast to ``x.dtype``
+in forward). Routed experts stay frozen (Non-Goal).
 
 ``forward_hidden_checkpointed`` encapsulates the two MLX constraints found by Probe 1:
 
@@ -66,7 +67,10 @@ class FrozenLoRALinear(nn.Module):
     """``y = base(x) + scale * (x @ A) @ B`` around a frozen (quantized) linear.
 
     ``lora_a [in, r]`` ~ U(+-1/sqrt(in)), ``lora_b [r, out]`` = 0 (or N(0, init_b_std)),
-    both BF16. With ``enabled = False`` the call is exactly ``base(x)`` (no LoRA compute),
+    both kept as **FP32 master** weights (BF16 half-ULP ``~6e-5`` at ``|A| ~ 0.02`` would
+    swamp ``lr ~ 1e-5`` AdamW updates). They are cast to ``x.dtype`` only inside the
+    forward, so activations stay BF16 while grads / AdamW ``m, v`` stay FP32.
+    With ``enabled = False`` the call is exactly ``base(x)`` (no LoRA compute),
     which gives the frozen reference policy for the P3-3 KL term without a second model.
     """
 
@@ -76,11 +80,11 @@ class FrozenLoRALinear(nn.Module):
         base.freeze()
         self.base = base
         bound = 1.0 / math.sqrt(in_dims)
-        self.lora_a = mx.random.uniform(-bound, bound, (in_dims, rank)).astype(mx.bfloat16)
+        self.lora_a = mx.random.uniform(-bound, bound, (in_dims, rank)).astype(mx.float32)
         if init_b_std > 0.0:
-            self.lora_b = (init_b_std * mx.random.normal((rank, out_dims))).astype(mx.bfloat16)
+            self.lora_b = (init_b_std * mx.random.normal((rank, out_dims))).astype(mx.float32)
         else:
-            self.lora_b = mx.zeros((rank, out_dims), dtype=mx.bfloat16)
+            self.lora_b = mx.zeros((rank, out_dims), dtype=mx.float32)
         self.rank = rank
         self.alpha = alpha
         self.scale = alpha / rank
@@ -90,7 +94,7 @@ class FrozenLoRALinear(nn.Module):
         y = self.base(x)
         if not self.enabled:
             return y
-        z = (x @ self.lora_a) @ self.lora_b
+        z = (x @ self.lora_a.astype(x.dtype)) @ self.lora_b.astype(x.dtype)
         return y + (self.scale * z).astype(y.dtype)
 
 
@@ -177,7 +181,7 @@ def save_lora_adapters(
     config: LoRAConfig | None = None,
     metadata: Mapping[str, str] | None = None,
 ) -> Path:
-    """Atomically write ONLY ``lora_a`` / ``lora_b`` (+ JSON config) to ``*.safetensors``."""
+    """Atomically write ONLY FP32 ``lora_a`` / ``lora_b`` (+ JSON config) to ``*.safetensors``."""
     path = Path(path)
     if path.suffix != ".safetensors":
         raise ValueError(f"adapter path must end with .safetensors: {path}")
@@ -203,7 +207,11 @@ def save_lora_adapters(
 
 
 def load_lora_adapters(model: nn.Module, path: Path) -> dict[str, Any]:
-    """Strictly load adapters into an already-attached model (exact keys AND shapes)."""
+    """Strictly load adapters into an already-attached model (exact keys AND shapes).
+
+    Tensors are cast to the wrapper's FP32 master dtype: FP32 files round-trip bit-exact
+    and legacy BF16 adapter files upcast losslessly.
+    """
     loaded: Any = mx.load(str(path), return_metadata=True)
     arrays: dict[str, mx.array] = loaded[0]
     meta: dict[str, str] = loaded[1]
