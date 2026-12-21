@@ -6,6 +6,8 @@
 
 `mlx-qwen4-edge` compresses `Qwen/Qwen4-35B-A3B` to **23.49–23.56 GiB active resident memory (`-8.19 GiB` / `-25.8%` vs. 4-bit B0)** via shard-by-shard streaming quantization (peak `4.47 GiB` RAM on a 16 GiB Linux CPU host), recovers decode speed to **54.69–55.62 tok/s** with a branchless custom Metal kernel, compresses 32K KV cache by **3.56×** without losing QSA sparsity, eliminates non-JIS Simplified-Chinese leakage on Japanese prompts (`0 / 100` on ELYZA-tasks-100 via an opt-in 2-state UTF-8 guard), and runs **full 64-step 35B GRPO RLVR on a single 48 GB Mac** (peak **`25.94 GiB`**, `7.63×` faster than stock MLX GatedDeltaNet autodiff) to erase the statistically significant 500-item downstream gap vs. 31.7 GiB 4-bit B0 (`p = 0.0259 → 0.2682` n.s.) with zero resident memory overhead after lossless Grid-Preserving 8-bit LoRA merging (`KL = 0.0000 nats` at ΔW = 0).
 
+While this repository is a vertically integrated reference implementation for `Qwen/Qwen4-35B-A3B`, its core building blocks—including the chunk-checkpointed Metal `gated_delta_vjp` kernel, 248K Chunked-64 GRPO loss, Grid-Preserving 8-bit LoRA merger, 2-state UTF-8 Japanese guard, and MCKP/Lean 4 structural models—are designed to be model-agnostic and reusable across MLX hybrid MoE and linear-attention models.
+
 ---
 
 ## Measured Benchmark Highlights (MacBook Pro M5 Pro / 48 GB UMA)
@@ -242,5 +244,5 @@ export PATH="$ELAN_HOME/bin:$PATH"
 
 ## License & Model Weights Notice
 
+- **Code license:** Licensed under the **Apache License, Version 2.0** — see [`LICENSE`](./LICENSE) for the full text.
 - **Model weights are NOT bundled in this repository.** Users download `Qwen/Qwen4-35B-A3B` (and optionally `unsloth/Qwen4-35B-A3B-MLX-4bit` for baseline comparison) directly from Hugging Face; all model weights and derived checkpoints remain subject to the upstream `Qwen/Qwen4-35B-A3B` license terms.
-- **Repository code license:** Pending root `LICENSE` file confirmation before tagging `v1.0.0` (Apache-2.0 recommended).

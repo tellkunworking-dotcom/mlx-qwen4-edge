@@ -1,8 +1,10 @@
 [project]
 name = "mlx-qwen4-edge"
 version = "1.0.0"
-description = "MLX extension for Qwen4 35B-A3B: Hadamard 3-bit quantization, dynamic layer skipping, KV compression, and ANE-GPU speculative decoding."
+description = "MLX engine for Qwen4-35B-A3B: sub-24 GiB mixed-bit quantization, branchless Metal decode & GatedDeltaNet VJP kernels, QSA-sparse KV, OpenAI-compatible serving, single-Mac RLVR, and Pure Lean 4 proofs."
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.0.0",
