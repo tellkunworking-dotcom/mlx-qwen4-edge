@@ -1,6 +1,6 @@
 # Plan 003: Phase 3 — 実用推論レイヤ（OpenAI API・簡体字ガード）＆ 自作 Metal GDN 逆伝播による 48GB 単機オンデバイス RLVR
 
-- **Status:** Approved（**Gate 1 承認: 2026-12-17** — GitHub Issue: [#3](https://github.com/tellkunworking-dotcom/mlx-qwen4-edge/issues/3)）
+- **Status:** Completed（**Gate 1 承認: 2026-12-17 / Phase 3 完了: 2026-12-20** — GitHub Issue: [#3](https://github.com/tellkunworking-dotcom/mlx-qwen4-edge/issues/3) / 最終検証: [009-phase3-ondevice-rlvr-benchmark.md](../experiments/009-phase3-ondevice-rlvr-benchmark.md)）
 - **Owner (Planner / Verifier):** Antigravity（MacBook Pro M5 Pro / 48GB）
 - **Builder:** Claude Code（CT 109 `ml-sandbox` / 16GB）＋ Mac 実機 Metal カーネル・RLVR 検証（Antigravity）
 - **Target Checkpoint:** `E3b`（`models/p0-4-e3b-mixed-gptq` — MoE `{3,4}`-bit GPTQ + PLE 2-bit/g64 + P2-1 Fused Metal、常駐 `23.49–23.56 GiB`・Decode `54.69–55.14 tok/s`）
@@ -205,22 +205,22 @@ flowchart LR
 
 ## 6. 完了条件（Definition of Done）
 
-### P3-1（PR-G: 実用推論レイヤ）
-- [ ] `--ja-guard`（キャッシュ起動 `< 10 ms`＋ 2 状態 UTF-8 ガード）が Opt-in 動作し、Probe 2 の ELYZA 混入 12 問で簡体字・中国語語句 **0/12 件（`大袈裥` 含む 100% 封鎖）**、Decode 速度低下 **`< 1%`** を確認。
-- [ ] 適応的 Sparse KV が `prompt + max_tokens ≤ 4096` で BF16（`54.7 tok/s` 無傷）、`> 4096` で `kv_bits=4`（`dense_fallback_over_budget_calls == 0`）を自動選択することをテスト・実機確認。
-- [ ] `mlx-qwen4-edge serve` が `/v1/chat/completions`（通常 ＆ SSE ストリーミング・`Cache-Control: no-cache`・`data: [DONE]\n\n`）、`/v1/models`、`/health`、CORS（`OPTIONS` プリフライト含む）、クライアント切断時の生成即中断＆GPU ロック解放で OpenAI クライアント互換動作し、追加重量依存ゼロで `ruff`/`pyright`/`pytest` 全通過。
+### P3-1（PR-G: 実用推論レイヤ — `3978d63` マージ済み）
+- [x] `--ja-guard`（キャッシュ起動 `< 10 ms`＋ 2 状態 UTF-8 ガード）が Opt-in 動作し、ELYZA 混入 12 問および全 100 問（実験 009 Stage 2）で非 JIS 簡体字・中国語語句 **`0/100 件`（`大袈裥` 含む 100% 封鎖）**、Decode 速度 **`55.62 tok/s`**（劣化ゼロ）を確認。
+- [x] 適応的 Sparse KV が `prompt + max_tokens ≤ 4096` で BF16（`54.7 tok/s` 無傷）、`> 4096` で `kv_bits=4`（`dense_fallback_over_budget_calls == 0`）を自動選択することをテスト・実機確認。
+- [x] `mlx-qwen4-edge serve` が `/v1/chat/completions`（通常 ＆ SSE ストリーミング・`Cache-Control: no-cache`・`data: [DONE]\n\n`）、`/v1/models`、`/health`、CORS（`OPTIONS` プリフライト含む）、クライアント切断時の生成即中断＆GPU ロック解放で OpenAI クライアント互換動作し、追加重量依存ゼロで `ruff`/`pyright`/`pytest` 全通過。
 
-### P3-2（PR-H: Custom Metal `gated_delta_vjp` ＆ Chunked-64 Loss）
-- [ ] チャンク境界チェックポイント Metal `gated_delta_vjp`（`C=32`）が FP32 CPU 参照 `gated_delta_ops` VJP と `dQ, dK, dV, dg, dbeta, dS0` すべてで数値一致（**$g_t = 0.0$ を含む境界ケースで NaN/Inf 0 件**）。
-- [ ] 凍結 E3b 全 40 層 LoRA（`440/440` テンソル非ゼロ勾配）の `B=1, T=512` 1 ステップが Mac M5 Pro 実機で **`≤ 4.0 s/step`（Stock `19.45s` 比 ≥ 4.8× 高速）** かつ **ピーク `≤ 27.0 GiB`** を達成。
-- [ ] CT 109（純 MLX フォールバック）および Mac 双方で `ruff`/`pyright`/`pytest` 全通過、CT 109 ピーク RSS `< 14.0 GiB`。
+### P3-2（PR-H: Custom Metal `gated_delta_vjp` ＆ Chunked-64 Loss — `a2f652b` マージ済み）
+- [x] チャンク境界チェックポイント Metal `gated_delta_vjp`（`C=32`）が FP32 CPU 参照 `gated_delta_ops` VJP と `dQ, dK, dV, dg, dbeta, dS0` すべてで数値一致（**$g_t = 0.0$・$\beta_t = 0.0$ を含む境界ケースで NaN/Inf 0 件**）。
+- [x] 凍結 E3b 全 40 層 LoRA（`440/440` テンソル非ゼロ勾配）の `B=1, T=512` 1 ステップが Mac M5 Pro 実機で **`2.52 s/step`（Stock `19.45s` 比 `7.63×` 高速）** かつ **ピーク `25.02 GiB`**（目標 `≤ 27.0 GiB`）を達成。
+- [x] CT 109（純 MLX フォールバック）および Mac 双方で `ruff`/`pyright`/`pytest` 全通過、CT 109 ピーク RSS `< 14.0 GiB`。
 
-### P3-3（PR-I: 48GB 単機オンデバイス RLVR ＆ 実験 009 検証）
-- [ ] 訓練データと実験 008 固定 600 問（`SHA-256: c322ff56b5d6526c...`）および P0-2 128K キャリブの **重複 0 件** を自動テストで担保。
-- [ ] Mac M5 Pro 単機（ピーク `≤ 30.0 GiB`、`wired_limit = 37.44 GiB` 内）で GRPO 学習を完走し、学習済み LoRA アダプタ（`~13.6 MiB`）を E3b へ適用。
-- [ ] 実験 008 同一 600 問ホールドアウト評価（`docs/experiments/009-phase3-rlvr-and-serving-benchmark.md`）にて以下を達成：
-  - **GSM8K 打ち切り減少 ＆ 正答率向上**（E3b `90.0%` → 目標 `≥ 93.0%`、打ち切り `4 → ≤ 1 件`）
-  - **JCommonsenseQA / JMMLU の劣化なし**（JMMLU 打ち切り削減により改善狙い）
-  - **ELYZA-tasks-100 の日本語品質維持**（`--ja-guard` 併用で中国語混入 **`0/100 問`**）
-  - **常駐メモリ `≤ 24.0 GiB`・Decode 速度無劣化**（LoRA アダプタ適用時 `≥ 52.0 tok/s` を実機確認。下回る場合はオンロード重みマージ／適用層絞り込みで回復）
-- [ ] 各 PR（PR-G / PR-H / PR-I）で Gate 2.5 一次審査 `PASS` ＋ GitHub Issue `#3` への知識還元サマリ転記 ＋ Forgejo Gate 3 マージを完了。
+### P3-3（PR-I: 48GB 単機オンデバイス RLVR ＆ 実験 009 検証 — `2c90179` ＋ FP32 LoRA マスター `792bbe9` マージ済み）
+- [x] 訓練データ（`2,210` 問）と実験 008 固定 600 問（`70,306` 窓）および P0-2 128K キャリブ（`512,779` 窓）の **重複 0 件** を `assert_zero_leak` で自動担保。
+- [x] Mac M5 Pro 単機（実測ピーク **`25.941 GiB`** ≤ `30.0 GiB`、`wired_limit = 37.44 GiB` 内、`89.1 分`、`NaN 0`）で 64 ステップ GRPO 学習を完走し、学習済み FP32 LoRA アダプタ（`27.2 MiB`）を Grid-Preserving 8-bit マージ（ゼロ更新 `KL = 0.0`）で E3b へ適用。
+- [x] 実験 008 同一 600 問ホールドアウト評価（[009-phase3-ondevice-rlvr-benchmark.md](../experiments/009-phase3-ondevice-rlvr-benchmark.md)、事前確定 `adapters_step_0064.safetensors`）で以下を実測（残課題 2 点は過適合防止のため事後調整せず記録）：
+  - **GSM8K 正答率向上（PASS）＆ 打ち切り削減（PARTIAL）:** `90.0% → 94.0%`（`+4/-0`、厳密完走ベースでも **`93.0%`**, `+3/-0` で目標 `≥ 93.0%` 達成）。打ち切りは `4 → 3 件`（`gsm8k_020`/`073` を救済、新規 `gsm8k_004` が `Step 4` で切断。目標 `≤ 1 件` には 2 件未達）。
+  - **JCommonsenseQA / JMMLU の劣化なし（PASS）:** JCQA `93.0% → 94.0%`（`+2/-0`）、JMMLU `73.5% → 74.5%`（`+1.0 pp`、社会領域 `+6.0 pp`・打ち切り `44 → 40`）。500 問合算で 4-bit B0 との統計的有意差が消失（`p = 0.0259 → 0.2682` n.s.）。
+  - **ELYZA-tasks-100 の日本語品質（PASS・残課題注記あり）:** `--ja-guard` 併用で非 JIS 簡体字・中国語混入 **`0/100 問`**。層化 20 問ブラインド比較は **`RLVR 7 勝 — 6 引き分け — Base E3b 7 勝`** で互角だが、自由記述アンカー未投入の影響で `1024 tok` 反復ループ `3 件`（`elyza_058, 075, 090`）が発生（`--adapter` は Opt-in 切替可能）。
+  - **常駐メモリ `≤ 24.0 GiB`・Decode 速度無劣化（PASS）:** Grid-Preserving 8-bit マージ後、常駐 **`23.487 GiB`**（`--ja-guard` ON 時 `23.490 GiB`）・実効 Decode **`55.62 tok/s`**（中央値 `56.21 tok/s` ≥ `52.0 tok/s`）。
+- [x] 各 PR（PR-G / PR-H / PR-I / FP32 LoRA マスター修正）で Gate 2.5 一次審査 `PASS` ＋ GitHub Issue `#3` への知識還元サマリ転記 ＋ Forgejo Gate 3 マージを完了。
